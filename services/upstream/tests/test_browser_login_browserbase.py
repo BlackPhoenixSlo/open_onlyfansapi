@@ -1,4 +1,4 @@
-"""Browserbase login: the session-create body (managed proxies, captcha solver off, 1280x800), a refused
+"""Browserbase login: the session-create body (no proxy, captcha solver off, 1280x800), a refused
 create failing loudly, waiting for and verifying the OnlyFans form, password scrubbing, the live view
 on the job, release, and that a success persists through the shared capture pipeline and binds the
 proxy the way a pasted cURL does. Browserbase HTTP is faked.
@@ -69,13 +69,13 @@ def bb_http(monkeypatch):
 
 # ─── session create / release ──────────────────────────────────────
 
-def test_the_session_runs_on_browserbases_managed_proxies_with_the_solver_off(bb_http):
+def test_the_session_runs_without_a_proxy_with_the_solver_off(bb_http):
     session = asyncio.run(bb.create_session())
     assert session["id"] == "sess-1"
     [(method, path, body)] = bb_http.calls
     assert (method, path) == ("POST", "/sessions")
     assert body["projectId"] == "proj-1"
-    assert body["proxies"] is True
+    assert "proxies" not in body
     assert body["browserSettings"] == {"solveCaptchas": False, "viewport": {"width": 1280, "height": 800}}
     assert body["timeout"] > 600  # outlives the 10-minute job
 
@@ -84,7 +84,7 @@ def test_a_refused_create_fails_loudly_with_no_retry(bb_http):
     bb_http.state["refuse"] = True
     with pytest.raises(bb.BrowserbaseError) as e:
         asyncio.run(bb.create_session())
-    assert e.value.status == 402 and "managed proxies" in str(e.value)
+    assert e.value.status == 402 and "couldn't start a Browserbase session" in str(e.value)
     assert len(bb_http.calls) == 1
 
 

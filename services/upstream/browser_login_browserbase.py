@@ -6,7 +6,7 @@ own live view (`live_view_url`, the session's `debuggerFullscreenUrl`). Browserb
 forced off (`solveCaptchas: false`) and nothing here adds stealth or fingerprint spoofing: a human
 solves every challenge.
 
-Proxy policy: the session runs on Browserbase's managed proxies (`proxies: true`); our proxy is never
+Proxy policy: the session runs on Browserbase's own network, no proxy (owner 2026-11-27); our proxy is never
 sent to Browserbase (residential/ISP proxies that work from the upstream answer Browserbase's CONNECT
 with 403). The proxy the operator picked is bound to the account after the login, the way a pasted
 cURL binds it, so every later call for the account egresses through it, like an extension-captured
@@ -84,8 +84,6 @@ async def _call(path: str, method: str = "GET", body: dict | None = None) -> dic
 def session_body(project_id: str) -> dict[str, Any]:
     return {
         "projectId": project_id,
-        # Browserbase's managed proxies; ours is bound to the account after the login.
-        "proxies": True,
         # A human solves challenges in the live view; Browserbase's solver defaults to on.
         "browserSettings": {"solveCaptchas": False, "viewport": dict(VIEWPORT)},
         # Outlive the job (Browserbase's default is 300 s) so the human has the job's full window.
@@ -94,12 +92,12 @@ def session_body(project_id: str) -> dict[str, Any]:
 
 
 async def create_session() -> dict[str, Any]:
-    """A session on Browserbase's managed proxies. Raises on any refusal: there is no fallback."""
+    """A Browserbase session. Raises on any refusal: there is no fallback."""
     _, project = _env()
     try:
         session = await _call("/sessions", "POST", session_body(project))
     except BrowserbaseError as e:
-        raise BrowserbaseError(f"couldn't start a Browserbase session on its managed proxies: {e}",
+        raise BrowserbaseError(f"couldn't start a Browserbase session: {e}",
                                e.status) from None
     if not session.get("id") or not session.get("connectUrl"):
         raise BrowserbaseError("Browserbase created a session without an id/connectUrl")
@@ -139,7 +137,7 @@ class BrowserbaseDriver(PlaywrightDriver):
         self.live_view_url: str | None = None
 
     async def launch(self, *, proxy_url: str | None, profile_dir: str) -> None:
-        """`proxy_url` is deliberately unused: the browser runs on Browserbase's managed proxies and the
+        """`proxy_url` is deliberately unused: the browser runs on Browserbase's own network and the
         job binds the operator's proxy to the account after the login."""
         from playwright.async_api import async_playwright
 
