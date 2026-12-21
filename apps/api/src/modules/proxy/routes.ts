@@ -87,6 +87,13 @@ export default async function proxyRoutes(app: FastifyInstance) {
   app.removeContentTypeParser('application/json');
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => done(null, body));
 
+  app.addContentTypeParser(/^(image|audio|video)\//i, { parseAs: 'buffer', bodyLimit: 25 * 1024 * 1024 }, (req, body, done) => {
+    if (req.method !== 'POST' || !/^\/v1\/\d+\/media\/upload$/.test(req.raw.url ?? req.url)) {
+      return done(new AppError(415, 'unsupported_media_type', 'Use POST /media/upload for binary files'));
+    }
+    done(null, body);
+  });
+
   // A team member needs the feature of the route's first path segment (feature-gate.ts).
   const member = (request: FastifyRequest) => proxyFeature(resolveUpstream(request.raw.url ?? request.url).path);
   app.all('/:account/*', { config: { member } }, async (request, reply) => {
@@ -96,13 +103,19 @@ export default async function proxyRoutes(app: FastifyInstance) {
     assertWriteScope(actor, request.method);
     await assertAccountAllowed(actor, accountId);
 
+    if (actor.role === 'member' && !actor.features.includes('chats') && proxyFeature(path) === 'vault' &&
+        new URLSearchParams(path.slice(path.indexOf('?') + 1)).has('chat_id')) {
+      throw new AppError(403, 'feature_not_allowed', 'Chat media requires chats permission');
+    }
     const headers: Record<string, string> = {
       'x-request-id': request.id,
       accept: request.headers.accept ?? 'application/json',
     };
     const cache = request.headers['x-of-cache'];
     if (typeof cache === 'string') headers['x-of-cache'] = cache;
-    const body =
+    const download = /^\/media\/download\/\d+(?:\?|$)/.test(path);
+    if (download && request.headers.range) headers.range = request.headers.range;
+    const body = Buffer.isBuffer(request.body) ? request.body :
       typeof request.body === 'string' && request.body.length > 0 && request.method !== 'GET' && request.method !== 'HEAD'
         ? request.body
         : undefined;
@@ -112,6 +125,7 @@ export default async function proxyRoutes(app: FastifyInstance) {
     reply.status(res.status);
     // `x-next-page` is read by wrapResponse and, like content-length, never forwarded (Fastify sets the length).
     res.headers.forEach((value, key) => {
+      if (download && ['content-range', 'accept-ranges', 'cache-control', 'x-content-type-options'].includes(key)) reply.header(key, value);
       if (FORWARDED_RESPONSE_HEADERS.has(key) || key.startsWith('x-ratelimit-')) reply.header(key, value);
     });
     return reply.send(wrapResponse(res, path, accountId) ?? res.body);

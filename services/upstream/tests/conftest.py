@@ -15,6 +15,8 @@ sys.path.insert(0, str(HERE.parent))
 os.environ["UPSTREAM_STATE_DIR"] = tempfile.mkdtemp(prefix="upstream-test-")
 os.environ["UPSTREAM_TOKEN"] = TOKEN = "test-token-0123456789"
 os.environ["OF_REQUIRE_PROXY"] = "true"
+os.environ["EARNINGS_POLL_INTERVAL_S"] = "0"
+os.environ["EXPIRED_POLL_INTERVAL_S"] = "0"
 os.environ["SENT_POLL_INTERVAL_S"] = "0"  # app's pumps poll no chat list (OFFake would see the calls)
 os.environ["MASS_POLL_INTERVAL_S"] = "0"  # nor the mass-message history
 

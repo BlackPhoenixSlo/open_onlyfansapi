@@ -96,6 +96,8 @@ services:
       BROWSERBASE_PROJECT_ID: ${BROWSERBASE_PROJECT_ID:-}
       SENT_POLL_INTERVAL_S: ${SENT_POLL_INTERVAL_S:-120}
       MASS_POLL_INTERVAL_S: ${MASS_POLL_INTERVAL_S:-120}
+      EARNINGS_POLL_INTERVAL_S: ${EARNINGS_POLL_INTERVAL_S:-120}
+      EXPIRED_POLL_INTERVAL_S: ${EXPIRED_POLL_INTERVAL_S:-120}
     # Sessions (cookies) and proxies.json (proxy passwords): credentials. Back up encrypted.
     volumes:
       - upstream_data:/data

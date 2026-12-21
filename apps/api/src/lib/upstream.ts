@@ -18,7 +18,7 @@ export type ForwardRequest = {
   method: string;
   /** Allow-listed by the proxy: never the client's `authorization`, `cookie` or `host`. */
   headers: Record<string, string>;
-  body?: string;
+  body?: string | Buffer;
 };
 
 export interface Upstream {
@@ -72,15 +72,15 @@ export function createUpstream(opts: { url: string; token: string; timeoutMs: nu
    */
   async function request(
     url: URL,
-    init: { method?: string; headers?: Record<string, string>; body?: string } = {},
+    init: { method?: string; headers?: Record<string, string>; body?: string | Buffer } = {},
   ): Promise<UpstreamResponse> {
     try {
       const res = await fetch(url, {
         method: init.method ?? 'GET',
         headers: { ...init.headers, authorization: `Bearer ${opts.token}` },
-        body: init.body,
+        body: Buffer.isBuffer(init.body) ? new Uint8Array(init.body) : init.body,
         redirect: 'manual',
-        signal: AbortSignal.timeout(opts.timeoutMs),
+        signal: AbortSignal.timeout(Buffer.isBuffer(init.body) ? Math.max(opts.timeoutMs, 180_000) : opts.timeoutMs),
       });
       return { status: res.status, ok: res.ok, headers: res.headers, body: Buffer.from(await res.arrayBuffer()) };
     } catch (err) {

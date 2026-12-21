@@ -3,18 +3,16 @@
 The only code that knows OF's WebSocket shapes. `classify` is pure apart from
 reading the clock when a frame carries no time of its own (`now` overrides it).
 Dropping noise is logged once per key, so losses stay visible.
-Mappings exist only for frames a capture has shown (`api2_chat_message`, `post_expire`,
-`chat_message_delete`; docs/spec/plan-v6-ws-events.md); every other key, minus the noise below,
-is passed through as `upstream.<key>` with its raw value.
+Subscription toasts also retain the raw `upstream.toasts` event for existing consumers.
 
 Event names are internal (v4) here; `event()` builds the frame id from the internal name and
-publishes the public (v5) name in `type`. Payloads follow the reference product's example for
-each type; `tests/fixtures/payloads/` holds their key structure.
+publishes the public (v5) name in `type`. See docs/webhooks.md for payloads and sources.
 """
 from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 log = logging.getLogger("upstream.events")
@@ -119,6 +117,41 @@ def _fan_data(ts: str) -> dict:
     }
 
 
+def _with_fan(row: dict) -> dict:
+    fan = user_id(row.get("user"))
+    return {**row, "user_id": str(fan)} if fan is not None else row
+
+
+def earning(account_id: int, row: dict, created: datetime) -> list[dict]:
+    ts = iso(created)
+    details = row.get("descriptionDetails")
+    kind = details.get("type") if isinstance(details, dict) else None
+    try:
+        gross = Decimal(str(row.get("amount")))
+        cents = int((gross * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)) if gross.is_finite() else None
+    except (InvalidOperation, ValueError, OverflowError):
+        cents = None
+    payload = {**_with_fan(row), "type": kind, "created_at": ts, "net_amount": row.get("net"),
+               "fee_amount": row.get("fee"), "vat_amount": row.get("vat"), "tax_amount": row.get("tax"),
+               "fanData": _fan_data(ts)}
+    out = [event("transactions.new", account_id, row["id"], ts, payload, cents)]
+    subtype = {"tips": "tip.received", "message": "ppv.unlocked",
+               "subscription_prolong": "subscription.renewed"}.get(str(kind))
+    if subtype:
+        out.append(event(subtype, account_id, row["id"], ts,
+                         {**payload, "amountGross": row.get("amount"), "amountNet": row.get("net")}, cents))
+    return out
+
+
+def expired_subscription(account_id: int, fan: int, user: dict, now: datetime) -> dict:
+    data = user.get("subscribedOnData")
+    expired = parse_time(data.get("expiredAt")) if isinstance(data, dict) else None
+    ts = iso(expired or now)
+    return event("subscription.expired", account_id, f"{fan}:{ts}", ts,
+                 {"user_id": str(fan), "user": user, "expiredAt": iso(expired) if expired else None,
+                  "fanData": _fan_data(ts)})
+
+
 def _chat_message(account_id: int, msg: Any, now: datetime) -> dict | None:
     """OF's message object is the payload, as in the reference product; a received one gains `fanData`."""
     if not isinstance(msg, dict):
@@ -178,6 +211,12 @@ def classify(account_id: int, frame: dict, *, now: datetime | None = None) -> li
         if key in NOISE_KEYS:
             _drop([key], "noise")
             continue
+        if key == "toasts" and isinstance(value, list):
+            for toast in value:
+                if (isinstance(toast, dict) and str(toast.get("type")).lower() in ("subscribed", "subscriber", "subscription")
+                        and toast.get("subType") in ("new_subscriber", "new_subscriber_trial")):
+                    out.append(event("subscription.new", account_id, toast.get("id"),
+                                     _ts(toast.get("createdAt"), now), _with_fan(toast)))
         if key == "api2_chat_message":
             ev = _chat_message(account_id, value, now)
         elif key == "post_expire":

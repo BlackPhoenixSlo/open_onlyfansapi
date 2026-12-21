@@ -29,6 +29,8 @@ usage, a playground and an API reference without building them.
 [Home](docs/media/home.png) · [Usage](docs/media/usage.png) · [API reference](docs/media/api-reference.png) ·
 [Video overview](docs/media/overview.webm)
 
+[Connect your own CRM](docs/creator-api.md) for media, voice notes, mass messages, live events and reconnects.
+
 ## What you get
 
 - **API keys.** `gk_` keys, shown once and stored as SHA-256 hashes. Create, rename, rescope and revoke from
@@ -72,7 +74,7 @@ usage, a playground and an API reference without building them.
 The upstream lives in [services/upstream](services/upstream). It holds each OF account's session and proxy, signs
 the account's calls to OF, and streams its events to OpenOnlyfansAPI over one WebSocket, which OpenOnlyfansAPI fans out to
 webhooks and `/v1/ws` clients. The deploy stack runs it under the `upstream` compose profile with no published
-port; accounts are connected to it from the VPS shell, not in OpenOnlyfansAPI
+port. Connect creators through the Accounts page or from the VPS shell
 ([deploy guide §7](deploy/hostinger.md#7-connect-an-of-account)). Any service that answers the same calls can
 replace it. Each call carries `Authorization: Bearer $UPSTREAM_TOKEN`:
 

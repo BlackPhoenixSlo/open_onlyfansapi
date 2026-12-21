@@ -69,7 +69,7 @@ def test_refuses_to_boot_with_a_short_token():
     assert "UPSTREAM_TOKEN" in r.stderr
 
 
-INTERVALS = ["SENT_POLL_INTERVAL_S", "MASS_POLL_INTERVAL_S"]
+INTERVALS = ["EARNINGS_POLL_INTERVAL_S", "EXPIRED_POLL_INTERVAL_S", "SENT_POLL_INTERVAL_S", "MASS_POLL_INTERVAL_S"]
 
 
 @pytest.mark.parametrize("name", INTERVALS)
@@ -352,6 +352,9 @@ def test_docs_json_lists_the_of_api_operations(routed):
     for _, path, op in ops.values():
         assert path.startswith("/of/")
         for p in op.get("parameters", []):
+            if p["in"] == "header":
+                assert p["name"] == "Range" and path == "/of/media/download/{media_id}"
+                continue
             assert p["in"] in ("query", "path"), p  # the account header is not published
             assert "anyOf" not in p["schema"] and p["schema"].get("type") != "null", p
     assert "/session/bootstrap" not in [p for p in spec["paths"] if p.startswith("/of/")]

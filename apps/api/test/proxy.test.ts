@@ -301,3 +301,22 @@ describe('proxy', () => {
     }
   });
 });
+
+it('forwards raw voice bytes only for uploads and respects write and account scopes', async () => {
+  const payload = Buffer.alloc(1024 * 1024 + 1, 0xff);
+  const upload = (key: string, url = '/v1/12/media/upload') =>
+    app.inject({ method: 'POST', url, headers: { ...bearer(key), 'content-type': 'audio/webm;codecs=opus' }, payload });
+  expect((await upload(readKey)).statusCode).toBe(403);
+  expect((await upload(limitedKey, '/v1/13/media/upload')).statusCode).toBe(403);
+  expect((await upload(writeKey, '/v1/12/chats')).statusCode).toBe(415);
+  expect((await upload(writeKey)).statusCode).toBe(200);
+  expect(last().body === payload.toString('base64')).toBe(true);
+});
+
+it('forwards range requests and raw media without JSON wrapping', async () => {
+  const res = await app.inject({ method: 'GET', url: '/v1/12/media/download/77',
+    headers: { ...bearer(readKey), range: 'bytes=1-2' } });
+  expect(res.statusCode).toBe(206);
+  expect(res.headers['content-range']).toBe('bytes 1-2/3');
+  expect(res.rawPayload).toEqual(Buffer.from([0, 255]));
+});

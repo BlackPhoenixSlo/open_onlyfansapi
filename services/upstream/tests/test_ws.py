@@ -52,3 +52,22 @@ async def _wait_for_socket():
             return
         await asyncio.sleep(0.01)
     raise AssertionError("socket never joined the hub")
+
+
+def test_polled_transaction_reaches_gateway_socket(client, of):
+    from datetime import UTC, datetime
+
+    from earnings_poller import EarningsPoller
+
+    now = datetime.now(UTC)
+    of.respond({"list": [{"id": "tx-demo", "createdAt": now.isoformat(), "amount": 1.15,
+                          "descriptionDetails": {"type": "tips"}}]})
+    poller = EarningsPoller(1001, of, upstream.hub.publish, interval=120, now=lambda: now)
+    with client.websocket_connect("/ws", subprotocols=GOOD) as ws:
+        client.portal.call(_wait_for_socket)
+        client.portal.call(poller.poll)
+        client.portal.call(upstream.hub.publish, {"type": "heartbeat", "ts": now.isoformat()})
+        assert ws.receive_json()["type"] == "transactions.new"
+        tip = ws.receive_json()
+        assert (tip["type"], tip["amount_cents"], tip["payload"]["id"]) == ("tips.received", 115, "tx-demo")
+        assert ws.receive_json()["type"] == "heartbeat"

@@ -39,7 +39,7 @@ export function toRow(request: FastifyRequest, reply: FastifyReply, { payload, i
   const status = reply.statusCode;
   const respBody = typeof payload === 'string' || Buffer.isBuffer(payload) ? payload : null;
   const reqBody =
-    typeof request.body === 'string' ? request.body : request.body == null ? null : JSON.stringify(request.body);
+    Buffer.isBuffer(request.body) || typeof request.body === 'string' ? request.body : request.body == null ? null : JSON.stringify(request.body);
   const keepBodies = env.LOG_BODIES === 'all' || (env.LOG_BODIES === 'errors' && status >= 400);
   const account = (request.params as { account?: string } | undefined)?.account;
   return {

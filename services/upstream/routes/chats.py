@@ -2,10 +2,18 @@
 parameter names are the reference product's; each handler maps them to OF's wire names."""
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from datetime import datetime
+from typing import Annotated, Any, Literal, Self
 
 from fastapi import APIRouter, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    StrictBool,
+    model_validator,
+)
 
 from deps import ApiError, Client
 from of_client import API_BASE
@@ -98,10 +106,19 @@ def chats_messages_list(
     return page
 
 
+class UploadClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    processId: str | int
+    host: str
+    name: str
+    extra: Any = None
+    thumbId: int | str | None = None
+
+
 class SendMessage(BaseModel):
     text: str
     price: float = 0
-    mediaFiles: list[int] = []  # the reference product's and OF's names
+    mediaFiles: list[int | UploadClaim] = []
     previews: list[int] = []
     lockedText: bool = False
 
@@ -109,7 +126,7 @@ class SendMessage(BaseModel):
 @router.post("/chats/{chat_id}/messages", operation_id="chats.messages.send")
 def chats_messages_send(client: Client, chat_id: int, body: SendMessage) -> Any:
     return client.send_message(
-        chat_id, body.text, price=body.price, media_files=body.mediaFiles,
+        chat_id, body.text, price=body.price, media_files=body.model_dump(exclude_unset=True).get("mediaFiles", []),
         previews=body.previews, locked_text=body.lockedText)
 
 
@@ -184,25 +201,42 @@ def mass_messaging_list(
     return page
 
 
+ListId = Annotated[int, Field(strict=True, gt=0)] | Annotated[str, Field(pattern=r"^\S+$")]
+
+
 class MassMessage(BaseModel):
-    """The reference body's fields that OF's queue call takes; any other field is a 422, not dropped."""
+    """Provide userIds, userLists or both. Set sendNow to true or supply a scheduledDate with timezone."""
     model_config = ConfigDict(extra="forbid")
 
     text: str
-    userIds: list[int] = Field(min_length=1, max_length=1, description=(
-        "Exactly one recipient; multi-recipient lists and send-now go through the passthrough."))
-    scheduledDate: str = Field(description="Required: ISO 8601 with an offset.")
+    userIds: list[PositiveInt] = []
+    userLists: list[ListId] = []
+    excludedLists: list[ListId] = []
+    scheduledDate: str | None = Field(default=None, description="ISO 8601 with an offset. Omit for sendNow.")
+    sendNow: StrictBool = False
     price: float = 0
-    mediaFiles: list[int] = []
+    mediaFiles: list[int | UploadClaim] = []
     previews: list[int] = []
     lockedText: bool = False
+
+    @model_validator(mode="after")
+    def check_delivery(self) -> Self:
+        if not (self.userIds or self.userLists):
+            raise ValueError("Provide userIds or userLists")
+        if self.sendNow == (self.scheduledDate is not None):
+            raise ValueError("Provide either scheduledDate or sendNow=true")
+        if self.scheduledDate is not None and datetime.fromisoformat(self.scheduledDate).tzinfo is None:
+            raise ValueError("scheduledDate requires a timezone offset")
+        return self
 
 
 @router.post("/mass-messaging", operation_id="massMessaging.create")
 def mass_messaging_create(client: Client, body: MassMessage) -> Any:
-    return client.schedule_message(
-        body.userIds[0], body.text, scheduled_date=body.scheduledDate, price=body.price,
-        locked_text=body.lockedText, media_files=body.mediaFiles, previews=body.previews)
+    payload = body.model_dump(exclude={"sendNow"}, exclude_none=True)
+    for field in ("userLists", "excludedLists"):
+        if not payload[field]:
+            del payload[field]
+    return client.queue_message(payload)
 
 
 @router.get("/mass-messaging/overview", operation_id="massMessaging.overview")

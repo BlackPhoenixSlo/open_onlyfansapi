@@ -420,6 +420,7 @@ describe('the owner manages members', () => {
     const res = await as(owner.cookie, 'PATCH', `/api/team/members/${chatter.memberId}`, { allowedAccountIds: [200], features: ['vault'] });
     expect(res.json().member).toMatchObject({ allowedAccountIds: [200], features: ['vault'] });
     expect((await as(chatter.cookie, 'GET', '/v1/200/posts')).statusCode).toBe(200);
+    expect((await as(chatter.cookie, 'GET', '/v1/200/media/download/7?chat_id=9')).json().error.code).toBe('feature_not_allowed');
     expect((await as(chatter.cookie, 'GET', '/v1/200/chats')).json().error.code).toBe('feature_not_allowed');
     expect((await as(chatter.cookie, 'GET', '/v1/100/posts')).json().error.code).toBe('account_not_allowed');
     expect((await as(chatter.cookie, 'GET', '/v1/stats')).json().error.code).toBe('feature_not_allowed');

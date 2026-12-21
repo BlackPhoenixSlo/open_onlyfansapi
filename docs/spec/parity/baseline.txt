@@ -41,6 +41,7 @@ GET mass-messaging
 GET mass-messaging/overview
 GET me
 GET me/model-start-date
+GET media/download/{}
 GET media/vault
 GET media/vault/lists
 GET media/vault/lists/{}
@@ -99,6 +100,8 @@ POST chats/{}/messages/{}/like
 POST chats/{}/messages/{}/pin
 POST chats/{}/mute
 POST mass-messaging
+POST media/upload
+POST media/vault
 POST media/vault/lists
 POST media/vault/lists/{}/media
 POST posts

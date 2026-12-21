@@ -175,12 +175,20 @@ describe('webhooks API', () => {
     expect(byStatus('emitted')).toEqual([
       'messages.received',
       'messages.sent',
+      'messages.ppv.unlocked',
       'messages.deleted',
       'chat_queue.finished',
+      'subscriptions.new',
+      'subscriptions.renewed',
+      'subscriptions.expired',
       'posts.expired',
+      'tips.received',
+      'transactions.new',
       'accounts.connected',
       'accounts.reconnected',
       'accounts.session_expired',
+      'media_uploads.completed',
+      'media_uploads.failed',
       'webhook.test',
       'upstream.*',
     ]);
@@ -189,8 +197,6 @@ describe('webhooks API', () => {
       'accounts.authentication_failed',
       'accounts.otp_code_required',
       'accounts.face_otp_required',
-      'media_uploads.completed',
-      'media_uploads.failed',
     ]);
     const all = await app.inject({ method: 'POST', url: '/v1/webhooks', headers: bearer(writeKey), payload: { url: 'https://e.com/all', events: catalogue } });
     expect(all.statusCode).toBe(201);

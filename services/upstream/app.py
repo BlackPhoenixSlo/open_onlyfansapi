@@ -27,12 +27,14 @@ import accounts
 import browser_login
 import client_pool
 import config
+import earnings_poller
 import mass_poller
 import proxies
 import proxy_stats
 import sent_poller
 import session_bootstrap
 import session_commit
+import vault_save
 from deps import (  # noqa: F401  (tests override account_client)
     ApiError,
     account_client,
@@ -71,8 +73,11 @@ def _poll_interval(name: str) -> float:
 
 
 pollers = {name: functools.partial(poller, interval=seconds) for name, poller, seconds in (
+    ("earnings", earnings_poller.EarningsPoller, _poll_interval("EARNINGS_POLL_INTERVAL_S")),
+    ("expired", earnings_poller.ExpiredPoller, _poll_interval("EXPIRED_POLL_INTERVAL_S")),
     ("sent", sent_poller.SentPoller, _poll_interval("SENT_POLL_INTERVAL_S")),
     ("mass", mass_poller.MassPoller, _poll_interval("MASS_POLL_INTERVAL_S"))) if seconds}
+pollers["vault_cleanup"] = vault_save.CleanupPoller
 hub = Hub()
 # `supervisor.require_proxy` is the one OF_REQUIRE_PROXY switch; `supervisor.blocker()` the one gate.
 supervisor = Supervisor(hub, require_proxy=(os.environ.get("OF_REQUIRE_PROXY") or "false").strip().lower()

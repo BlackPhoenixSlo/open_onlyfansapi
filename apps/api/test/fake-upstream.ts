@@ -211,6 +211,11 @@ export async function startFakeUpstream(token: string, accounts: FakeAccount[] =
   ];
   const app = Fastify({ forceCloseConnections: true });
   await app.register(websocket, { options: { handleProtocols: (p) => (p.has('bearer') ? 'bearer' : false) } });
+  app.addContentTypeParser('audio/webm', { parseAs: 'buffer', bodyLimit: 25 * 1024 * 1024 }, (_req, body, done) => done(null, body));
+  app.get('/of/media/download/77', async (request, reply) => {
+    if (request.headers.range !== 'bytes=1-2') return reply.code(416).send();
+    return reply.code(206).header('content-range', 'bytes 1-2/3').type('audio/webm').send(Buffer.from([0, 255]));
+  });
   app.removeContentTypeParser('application/json');
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => done(null, body));
 
@@ -226,7 +231,7 @@ export async function startFakeUpstream(token: string, accounts: FakeAccount[] =
     if (request.headers.authorization !== `Bearer ${token}`) return reply.status(401).send({ error: 'UNAUTHORIZED' });
   });
   app.addHook('preHandler', async (request) => {
-    requests.at(-1)!.body = typeof request.body === 'string' ? request.body : null;
+    requests.at(-1)!.body = Buffer.isBuffer(request.body) ? request.body.toString('base64') : typeof request.body === 'string' ? request.body : null;
   });
 
   app.get('/docs/json', async (_request, reply) => (state.specFails ? reply.status(500).send({ error: 'boom' }) : UPSTREAM_SPEC));

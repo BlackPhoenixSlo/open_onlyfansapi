@@ -46,29 +46,29 @@ it validates. **Status** says whether this gateway sends the event:
 - **emitted**: sent today.
 - **TBC**: the OnlyFans source is known, but the upstream does not map it yet (it needs a captured frame or a
   poller). Until then such a frame may arrive as `upstream.<name>`.
-- **never**: there is no source in a self-hosted gateway (the reference API's own connect flow, uploads), so it is
+- **never**: there is no source in a self-hosted gateway (the reference API's own connect flow), so it is
   accepted in a filter and never sent.
 
 | Type | Status | Sent when | `payload` |
 |---|---|---|---|
 | `messages.received` | emitted | A connected account received a message | The OnlyFans message object, with `fromUser` |
 | `messages.sent` | emitted | A connected account sent a direct message (polled, see below; mass and other queued messages are not sent; a broadcast arrives as `chat_queue.finished`) | The OnlyFans message object, with `toUser` |
-| `messages.ppv.unlocked` | TBC | A fan unlocked a paid message (post unlocks arrive as `transactions.new`) | The OnlyFans notification, with `user` |
+| `messages.ppv.unlocked` | emitted | A fan paid for a message | The transaction, with `amountGross` and `amountNet` |
 | `messages.deleted` | emitted | A message in one of the account's chats was deleted | `{ id }` (the message id, as a string) |
 | `messages.liked` | TBC | A fan liked a message | `{ id }` |
 | `messages.unliked` | TBC | A fan unliked a message | `{ id }` |
 | `chat_queue.updated` | TBC | A mass-message queue made progress | The queue's state (`pending`, `total`, `isDone`, ...) |
 | `chat_queue.finished` | emitted | A broadcast (mass message) of a connected account finished sending (polled, see below) | OnlyFans's mass-message history entry: id (the queue id), date, text, sentCount, viewedCount, isCanceled, mediaCount, ... |
-| `subscriptions.new` | TBC | A fan subscribed | The OnlyFans notification, with `user` |
-| `subscriptions.renewed` | TBC | A fan renewed | The OnlyFans notification, with `user` |
-| `subscriptions.expired` | TBC | A fan's subscription expired | The subscription, with `user` and `expiredAt` |
+| `subscriptions.new` | emitted | A subscriber or trial notification arrived | The subscription toast, with `user_id` when available |
+| `subscriptions.renewed` | emitted | A paid subscription renewed | The renewal transaction |
+| `subscriptions.expired` | emitted | A fan appeared in the recent expirations feed | `{ user_id, user, expiredAt, fanData }` |
 | `users.typing` | TBC | A fan is typing | `{ id }` |
 | `users.online` | TBC | A fan came online | `{ fan, observed_at, ... }` |
 | `users.offline` | TBC | A fan went offline | Same as `users.online` |
 | `posts.liked` | TBC | A fan liked a post | The OnlyFans notification, with `user` |
 | `posts.expired` | emitted | A post in the account's feed expired, not only one of its own (ours; the reference API has no such event) | `{ postId }` |
-| `tips.received` | TBC | A fan tipped | The OnlyFans notification, with `amountGross`, `amountNet` and `user` |
-| `transactions.new` | TBC | A new earnings transaction | The transaction (`amount`, `net_amount`, `currency`, ...) |
+| `tips.received` | emitted | A fan tipped | The transaction, with `amountGross` and `amountNet` |
+| `transactions.new` | emitted | A new earnings transaction appeared | The transaction, with `type`, `created_at`, `net_amount` and `fanData` |
 | `accounts.connected` | emitted | An account was connected for the first time (`connect.py`) | `{ state, progress, latestAuthAttempt }` |
 | `accounts.reconnected` | emitted | An account that already had a session was connected again | Same as `accounts.connected` |
 | `accounts.disconnected` | never | | |
@@ -76,13 +76,14 @@ it validates. **Status** says whether this gateway sends the event:
 | `accounts.authentication_failed` | never | | |
 | `accounts.otp_code_required` | never | An account whose session needs a 2FA code (OF's 400 "otpState") is reported as `accounts.session_expired` instead | |
 | `accounts.face_otp_required` | never | | |
-| `media_uploads.completed` | never | | |
-| `media_uploads.failed` | never | | |
+| `media_uploads.completed` | emitted | Upload accepted or matched an existing file. Transcoding can still be in progress. | |
+| `media_uploads.failed` | emitted | Storage or conversion failed after input validation. | |
 | `webhook.test` | emitted | You call the test route. It ignores the endpoint's `events` filter | `{ message }` |
 | `upstream.*` | emitted | Any other upstream event, as `upstream.<name>`. Subscribing to `upstream.*` covers all of them | The upstream's raw value |
 
 `GET /v1/webhooks/events` returns the same list, with the status in each description. Payloads are built by the
-upstream; amounts are OnlyFans' gross figures in cents, and the ledger behind `/v1/stats` stores them per event.
+upstream. The ledger behind `/v1/stats` stores gross cents by event type. Transaction payloads keep the
+source currency units, including `amountGross` and `amountNet`.
 
 When the upstream starts mapping a TBC type, its frames move from `upstream.<name>` to the catalogue name. An
 endpoint that relied on `upstream.*` for them then needs the catalogue name in its `events` filter (or an empty
@@ -92,8 +93,19 @@ or stop sending it.
 `accounts.reconnected` fires on every successful bootstrap of an account that already had a session, not only after
 a disconnect or an expired session.
 
-**Payload notes.** The payloads have the keys of the reference API's examples, but live OnlyFans frames carry fewer
-of them:
+**Payload notes**
+
+- `transactions.new` covers every earnings type. A tip, paid message or paid renewal also produces
+  `tips.received`, `messages.ppv.unlocked` or `subscriptions.renewed` with the same transaction ID.
+  Count only `transactions.new` for revenue. The IDs are transaction IDs, not message IDs. The upstream reads
+  up to four pages of 100 transactions every `EARNINGS_POLL_INTERVAL_S` seconds, starting two intervals
+  before startup and overlapping two intervals after each successful poll. Older or late records can be missed.
+- `subscriptions.new` comes from live subscriber and trial toasts, including free subscriptions. The raw
+  `upstream.toasts` event remains available. A payment alone does not generate another new subscriber event.
+- `subscriptions.expired` compares successive recent expiration lists every `EXPIRED_POLL_INTERVAL_S` seconds.
+  The first list sets the baseline. A fan who leaves and reappears may be reported again. An ID-only entry
+  has `expiredAt: null` and uses the observation time. Expirations that leave the list between polls can be missed.
+  Both polling settings default to 120 seconds, accept 10 through 86400 and use 0 to disable the poller.
 
 - `messages.received`: observed on a subscriber-side account (a 3-day capture, docs/spec/plan-v6-ws-events.md), the
   frame carried the reference's full 42-key `fromUser` and no `replyToMessage`; creator-side frames are

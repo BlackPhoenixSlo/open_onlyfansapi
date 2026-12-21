@@ -1315,8 +1315,8 @@ class OFClient:
         # OF silently ignores previews on free messages, so price=0 + a
         # non-empty previews list is also worth flagging.
         log_of.info(
-            "send_message chat=%s price=%s mediaFiles=%r previews=%r giphyId=%r",
-            chat_id, price, body["mediaFiles"], body["previews"],
+            "send_message chat=%s price=%s mediaCount=%s previews=%r giphyId=%r",
+            chat_id, price, len(body["mediaFiles"]), body["previews"],
             body.get("giphyId"),
         )
         return self.post_json(f"{API_BASE}/chats/{chat_id}/messages", json_body=body)
@@ -1928,29 +1928,7 @@ class OFClient:
 
     # ── Scheduled / mass messaging ─────────────────────────────
 
-    def schedule_message(self, chat_id: str | int, text: str, *,
-                         scheduled_date: str, price: int | float = 0,
-                         locked_text: bool = False,
-                         media_files: list[int] | None = None,
-                         previews: list[int] | None = None) -> Any:
-        """POST /api2/v2/messages/queue — schedule a message for future delivery.
-
-        VERIFIED LIVE. The right path is `/messages/queue`, NOT
-        `/chats/{id}/messages` with a scheduledDate field — the latter accepts
-        the field but sends immediately (OF silently ignores it on that path).
-
-        `scheduled_date` is ISO 8601 with timezone offset, e.g.
-        '2026-06-01T18:00:00+00:00'. Returns the queue entry:
-        `{id, date, isReady, isDone, total, pending, canUnsend, ...}`."""
-        body = {
-            "text": text,
-            "lockedText": locked_text,
-            "mediaFiles": media_files or [],
-            "price": price,
-            "previews": previews or [],
-            "scheduledDate": scheduled_date,
-            "userIds": [int(chat_id)],
-        }
+    def queue_message(self, body: dict) -> Any:
         return self.post_json(f"{API_BASE}/messages/queue", json_body=body)
 
     def cancel_scheduled(self, queue_id: int) -> Any:
@@ -1960,7 +1938,7 @@ class OFClient:
     # ── Posts: write ───────────────────────────────────────────
 
     def create_post(self, text: str, *,
-                    media_files: list[int] | None = None,
+                    media_files: list[int | dict] | None = None,
                     price: int | float = 0,
                     previews: list[int] | None = None,
                     posted_at: str | None = None,

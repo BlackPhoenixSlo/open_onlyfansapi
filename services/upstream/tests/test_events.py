@@ -139,7 +139,6 @@ def test_unknown_key_passes_through_raw():
 
 
 def test_unmapped_types_are_never_invented():
-    # Tips, PPV unlocks and subscriptions stay unemitted until a real frame is captured.
     for key in ("tip", "new_subscriber", "purchase", "story_tips"):
         [ev] = classify(ACCOUNT, {key: {"amount": 5}}, now=NOW)
         assert ev["type"] == f"upstream.{key}"
@@ -167,3 +166,14 @@ def test_dropped_keys_are_logged_once(caplog, monkeypatch):
     assert len(msgs) == 2
     assert any("'brand_new_counter' as a counter" in m for m in msgs)
     assert any("'online_status' as noise" in m for m in msgs)
+
+
+def test_subscription_toasts_keep_raw_stream_and_skip_other_notifications():
+    rows = [{"type": "subscribed", "subType": "new_subscriber", "id": 8, "user": {"id": 123}},
+            {"type": "subscribed", "subType": "new_subscriber_trial", "id": 9},
+            {"type": "tip", "subType": "new_subscriber", "id": 10}, None]
+    frames = classify(ACCOUNT, {"toasts": rows}, now=NOW)
+    assert [f["type"] for f in frames] == ["subscriptions.new", "subscriptions.new", "upstream.toasts"]
+    assert frames[0]["id"] == "subscription.new:100001:8"
+    assert frames[0]["payload"]["user_id"] == "123"
+    assert frames[2]["payload"] == rows

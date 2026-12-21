@@ -151,13 +151,33 @@ def test_mass_message_maps_the_body_to_of(client, of_fake):
         **SENT, "price": 5, "lockedText": True, "mediaFiles": [1007, 1008], "previews": [1007]})]
 
 
+@pytest.mark.parametrize("audience", [
+    {"userIds": [1002, 1003]},
+    {"userLists": ["fans", 1004], "excludedLists": [1009]},
+    {"userIds": [1002], "userLists": ["fans"]},
+])
+@pytest.mark.parametrize("timing", [{"sendNow": True}, {"scheduledDate": SENT["scheduledDate"]}])
+def test_mass_message_sends_one_queue_request(client, of_fake, audience, timing):
+    of_fake.respond({"id": 1005})
+    result = client.post("/of/mass-messaging", headers=H, json={"text": "hi", **audience, **timing})
+    assert result.json() == {"id": 1005}
+    wire = {**SENT, "userIds": [], **audience}
+    if "sendNow" in timing:
+        del wire["scheduledDate"]
+    assert of_fake.calls == [("POST", f"{OF}/messages/queue", wire)]
+
+
 @pytest.mark.parametrize("body", [
-    {"userIds": [1002], "scheduledDate": "2026-10-03T18:00:00+00:00"},                       # no text
-    {"text": "hi", "scheduledDate": "2026-10-03T18:00:00+00:00"},                            # no recipient
-    {"text": "hi", "userIds": [1002, 1003], "scheduledDate": "2026-10-03T18:00:00+00:00"},   # one recipient only
-    {"text": "hi", "userIds": [1002]},                                                         # no date
-    {"text": "hi", "userIds": [1002], "scheduledDate": "2026-10-03T18:00:00+00:00",
-     "userLists": [1009]},                                                                     # not sent, so refused
+    {"userIds": [1002], "scheduledDate": SENT["scheduledDate"]},
+    {"text": "hi", "scheduledDate": SENT["scheduledDate"]},
+    {"text": "hi", "userIds": [1002]},
+    {"text": "hi", "userIds": [1002], "sendNow": True, "scheduledDate": SENT["scheduledDate"]},
+    {"text": "hi", "userIds": [1002], "scheduledDate": ""},
+    {"text": "hi", "userIds": [1002], "scheduledDate": "2026-10-03T18:00:00"},
+    {"text": "hi", "userIds": [1002], "sendNow": "true"},
+    {"text": "hi", "userLists": ["  "], "sendNow": True},
+    {"text": "hi", "excludedLists": ["fans"], "sendNow": True},
+    {"text": "hi", "userIds": [1002], "sendNow": True, "unexpected": True},
 ])
 def test_mass_message_rejects_what_it_cannot_send(client, of_fake, body):
     assert client.post("/of/mass-messaging", headers=H, json=body).status_code == 422
