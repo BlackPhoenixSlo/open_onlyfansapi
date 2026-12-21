@@ -136,6 +136,14 @@ a disconnect or an expired session.
   change, a crash); broadcasts OnlyFans could not be read for during the whole 24 hours after them; and, past 50
   broadcasts in 24 hours, the ones OnlyFans leaves off its page. `chat_queue.updated` is not sent: a broadcast
   reaches its fans in under a minute, faster than a poll can see progress.
+- **Presence and like events** — `users.typing`, `users.online`, `users.offline`, `messages.liked`,
+  `messages.unliked` and `posts.liked` remain TBC. The [subscriber-side observations](spec/plan-v6-ws-events.md)
+  provide no verified payloads for these mappings. A frame such as `{"typing":{"id":200002}}` passes through
+  as `upstream.typing` for the originating account. The counter filter drops standalone frames such as
+  `{"typing":true}` and `{"typing":200002}`. The gateway also ignores `online_status`, including mixed
+  online and offline values. The CRM uses `typing.id` as a possible fan ID, but its test uses a synthetic
+  frame. That leaves the field’s meaning unverified. A toast with `type: "like"` stays in `upstream.toasts`
+  when the payload does not identify a message or post. These examples are synthetic.
 - `fanData.available` is `false` and the `spending` figures are zero, because the gateway does not compute fan
   spending. `fanData.last_updated_at` is the message's time. Branch on `available` before using `spending`.
 
