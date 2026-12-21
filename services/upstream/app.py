@@ -559,6 +559,10 @@ class BrowserLoginInput(BaseModel):
     text: str | None = None
 
 
+class BrowserLoginRetry(BaseModel):
+    mode: Literal["fill", "check"] | None = None
+
+
 def _principal(x_login_principal: str | None) -> str:
     principal = (x_login_principal or "").strip()
     if not principal:
@@ -659,6 +663,22 @@ async def browser_login_input(
         job.submit_input(body.model_dump(exclude_none=True))
     except ValueError as e:
         raise ApiError(409, "job_not_live", str(e)) from e
+    return job.snapshot()
+
+
+@app.post("/login/browser/{job_id}/retry", tags=["operator"], operation_id="login.browser.retry")
+async def browser_login_retry(
+    job_id: str, body: BrowserLoginRetry | None = None,
+    x_login_principal: Annotated[str | None, Header(include_in_schema=False)] = None,
+) -> dict:
+    """`{"mode": "fill" | "check"}` for a job stuck typing or on a challenge: `fill` retypes the login it
+    was started with and submits it (only on OnlyFans, never over the 2FA prompt), `check` looks for a
+    signed-in page at once. On a challenge it is always `check`. 409 `retry_not_expected` in any other state."""
+    job = _login_job(job_id, x_login_principal)
+    try:
+        job.ask_retry(body.mode if body else None)
+    except browser_login.RetryConflict as e:
+        raise ApiError(409, "retry_not_expected", str(e)) from None
     return job.snapshot()
 
 

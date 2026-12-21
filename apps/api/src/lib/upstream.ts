@@ -46,6 +46,8 @@ export interface Upstream {
   browserLoginInput(jobId: string, body: string, principal: string, requestId: string): Promise<UpstreamResponse>;
   /** `POST {origin}/login/browser/{jobId}/otp` (`x-login-principal`) with a JSON `{ code }` → the job snapshot. */
   browserLoginOtp(jobId: string, body: string, principal: string, requestId: string): Promise<UpstreamResponse>;
+  /** `POST {origin}/login/browser/{jobId}/retry` (`x-login-principal`) with a JSON `{ mode? }` → the job snapshot. */
+  browserLoginRetry(jobId: string, body: string, principal: string, requestId: string): Promise<UpstreamResponse>;
   /** `POST {origin}/login/browser/{jobId}/cancel` (`x-login-principal`) → the job snapshot. */
   cancelBrowserLogin(jobId: string, principal: string, requestId: string): Promise<UpstreamResponse>;
   /** The raw (unbuffered) SSE response for `GET {origin}/login/browser/{jobId}/stream?token=…`, to pipe to the client. */
@@ -151,6 +153,17 @@ export function createUpstream(opts: { url: string; token: string; timeoutMs: nu
       }),
     browserLoginOtp: (jobId, body, principal, requestId) =>
       request(new URL(`/login/browser/${encodeURIComponent(jobId)}/otp`, origin), {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          'x-login-principal': principal,
+          'x-request-id': requestId,
+        },
+        body,
+      }),
+    browserLoginRetry: (jobId, body, principal, requestId) =>
+      request(new URL(`/login/browser/${encodeURIComponent(jobId)}/retry`, origin), {
         method: 'POST',
         headers: {
           accept: 'application/json',

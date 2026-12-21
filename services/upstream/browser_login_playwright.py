@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from urllib.parse import urlparse
 
 from browser_login import CapturedLogin, Challenge, Observation
 
@@ -31,6 +32,9 @@ NAV_TIMEOUT_MS = 45_000
 FORM_WAIT_S = 30          # the login form must show within this
 FIELD_TIMEOUT_MS = 5_000  # one fill / read / click attempt
 FILL_ATTEMPTS = 3         # fill, then retype key by key, verifying the value each time
+RETRY_PEEK_S = 2          # a retry looks this long for the form already on screen
+RETRY_FORM_WAIT_S = 10    # then reopens OnlyFans and waits this long for it
+TRUSTED_HOSTS = ("onlyfans.com", "www.onlyfans.com")
 
 
 class LoginFormError(RuntimeError):
@@ -145,6 +149,30 @@ class PlaywrightDriver:
         await self._dismiss_cookie_banner()
         await _fill_verified(em, email, "email")
         await _fill_verified(pw, password, "password")
+
+    async def refill(self, email: str, password: str) -> None:
+        """Retype and submit the login form on screen; with none, reopen OnlyFans and wait for it. Only on
+        OnlyFans' own https origin, and never once the 2FA prompt shows."""
+        for wait_s in (RETRY_PEEK_S, RETRY_FORM_WAIT_S):
+            if wait_s == RETRY_FORM_WAIT_S:
+                if await self._otp_visible():
+                    return
+                await self._page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+            if not self._on_onlyfans():
+                continue
+            try:
+                await self.fill_login_form(email, password, wait_s=wait_s)
+            except LoginFormError as e:
+                log.info("filling the OnlyFans login again: no form (%s)", e)
+                continue
+            if self._on_onlyfans():
+                await self.submit_login_form()
+                return
+        raise LoginFormError("the OnlyFans login form did not show again")
+
+    def _on_onlyfans(self) -> bool:
+        url = urlparse(getattr(self._page, "url", "") or "")
+        return url.scheme == "https" and (url.hostname or "").lower() in TRUSTED_HOSTS
 
     async def _dismiss_cookie_banner(self) -> None:
         # Best effort: the banner does not block the form, it only crowds the view.

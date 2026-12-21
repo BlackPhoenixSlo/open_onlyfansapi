@@ -48,6 +48,9 @@ OTP_ASK = "enter the 2FA code"
 OTP_CHECKING = "checking the 2FA code"
 OTP_REJECTED = "OnlyFans didn't accept that code (or hasn't answered yet) — try again"
 OTP_NOT_TYPED = "couldn't type the 2FA code — try again or type it in the live view"
+RETRY_MODES = ("fill", "check")
+RETRY_FILLING = "filling the OnlyFans login again"
+RETRY_NOT_FILLED = "couldn't fill the OnlyFans login again — type it in the live view"
 
 
 class State(str, Enum):
@@ -66,6 +69,10 @@ TERMINAL = {State.DONE, State.ERROR, State.CANCELLED}
 
 class OtpConflict(RuntimeError):
     """A 2FA code arrived while the job is not on the prompt, or while another code is being checked."""
+
+
+class RetryConflict(RuntimeError):
+    """A retry was asked while the job is neither typing nor on a challenge."""
 
 
 class _Cancelled(Exception):
@@ -107,6 +114,9 @@ class LoginDriver(Protocol):
 
     async def launch(self, *, proxy_url: str | None, profile_dir: str) -> None: ...
     async def submit_credentials(self, email: str, password: str) -> None: ...
+    async def refill(self, email: str, password: str) -> None:
+        """Retype and submit the login form on screen (else reopen the login page for it), only on
+        OnlyFans' own origin and never over the 2FA prompt."""
     async def observe(self) -> Observation: ...
     async def screenshot(self) -> tuple[bytes, int, int]: ...
     async def click(self, x: int, y: int) -> None: ...
@@ -179,6 +189,8 @@ class LoginJob:
         self._updated = asyncio.Event()
         self._inputs: asyncio.Queue[dict] = asyncio.Queue()
         self._task: asyncio.Task | None = None
+        self._retry_mode: str | None = None
+        self._wake = asyncio.Event()
 
     # ── state / notifications ──────────────────────────────────────
 
@@ -270,6 +282,40 @@ class LoginJob:
             self._inputs.put_nowait(e)
         return False
 
+    # ── retry ──────────────────────────────────────────────────────
+
+    def ask_retry(self, mode: str | None = None) -> None:
+        """The operator's nudge for a job stuck typing or on a challenge: `fill` retypes the login it was
+        started with, `check` looks for a signed-in page now. On a challenge it is always `check`."""
+        if mode is not None and mode not in RETRY_MODES:
+            raise ValueError("retry mode must be 'fill' or 'check'")
+        if self.expired or self.state not in (State.TYPING, State.CHALLENGE):
+            raise RetryConflict(f"nothing to fill or check right now (state: {self.state.value})")
+        self._retry_mode = "check" if self.state is State.CHALLENGE else (mode or "fill")
+        self._wake.set()
+
+    def _take_retry_mode(self) -> str | None:
+        mode, self._retry_mode = self._retry_mode, None
+        return mode
+
+    async def _retry(self, driver: LoginDriver) -> None:
+        """Retype the login while the page still shows no challenge, prompt or session (worker only).
+        Only exception class names are logged: Playwright's messages echo the values."""
+        if self._take_retry_mode() != "fill" or self.state is not State.TYPING:
+            return
+        self._set_state(State.TYPING, RETRY_FILLING)
+        try:
+            await driver.refill(self._email, self._password)
+        except Exception as e:  # noqa: BLE001 — the live view stays the fallback
+            log.info("browser login %s: filling the login again failed: %s", self.id, type(e).__name__)
+            self._set_state(State.TYPING, RETRY_NOT_FILLED)
+
+    async def _pause(self) -> None:
+        """Wait out one poll interval, cut short by a retry."""
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._wake.wait(), POLL_INTERVAL_S)
+        self._wake.clear()
+
     # ── the 2FA slot ───────────────────────────────────────────────
 
     def submit_otp(self, code: str) -> None:
@@ -359,9 +405,14 @@ class LoginJob:
             await driver.launch(proxy_url=self._proxy_url, profile_dir=f"login-{self.id}")
             self.live_view_url = getattr(driver, "live_view_url", None)
             self._set_state(State.TYPING, "entering credentials")
-            await driver.submit_credentials(self._email, self._password)
-            # Credentials are no longer needed in memory.
-            self._email = self._password = ""
+            try:
+                await driver.submit_credentials(self._email, self._password)
+            except Exception as e:
+                if self._retry_mode != "fill":
+                    raise
+                log.info("browser login %s: first fill failed, filling again: %s", self.id, type(e).__name__)
+            else:
+                self._retry_mode = None
 
             while True:
                 if self.expired:
@@ -392,7 +443,10 @@ class LoginJob:
                 else:  # working
                     if self.state not in (State.TYPING, State.STARTING):
                         self._set_state(State.TYPING)
-                await asyncio.sleep(POLL_INTERVAL_S)
+                    await self._retry(driver)
+                if obs.kind != "working":
+                    self._retry_mode = None
+                await self._pause()
         except _Cancelled:
             self._set_state(State.CANCELLED, "cancelled")
         except asyncio.CancelledError:
@@ -406,6 +460,8 @@ class LoginJob:
             self.needs_otp = False
             self._clear_otp()
             self._otp_seen.clear()  # the error above is already scrubbed; no code outlives the worker
+            self._email = self._password = ""
+            self._retry_mode = None
             with contextlib.suppress(Exception):
                 await driver.close()
 

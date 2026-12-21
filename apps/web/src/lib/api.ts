@@ -136,6 +136,10 @@ export const sendBrowserLoginInput = (jobId: string, body: BrowserLoginInputBody
 export const submitBrowserLoginOtp = (jobId: string, code: string) =>
   api<BrowserLoginJob>(`/api/accounts/login/browser/${encodeURIComponent(jobId)}/otp`, { method: 'POST', body: { code } });
 
+/** Nudge a job stuck typing (`fill` retypes its login) or on a challenge / waiting (`check` looks for a session now). */
+export const retryBrowserLogin = (jobId: string, mode: 'fill' | 'check') =>
+  api<BrowserLoginJob>(`/api/accounts/login/browser/${encodeURIComponent(jobId)}/retry`, { method: 'POST', body: { mode } });
+
 export const cancelBrowserLogin = (jobId: string) =>
   api<BrowserLoginJob>(`/api/accounts/login/browser/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
 

@@ -189,6 +189,14 @@ export type BrowserLoginInputBody = z.infer<typeof browserLoginInputBody>;
 export const browserLoginOtpBody = z.object({ code: z.string().max(64) });
 export type BrowserLoginOtpBody = z.infer<typeof browserLoginOtpBody>;
 
+/**
+ * Nudge a stuck job: `fill` retypes the login it was started with (only on OnlyFans, never over the 2FA prompt), `check`
+ * looks for a signed-in page at once. On a challenge it is always `check`; 409 `retry_not_expected` unless the job is
+ * `typing` or `challenge`.
+ */
+export const browserLoginRetryBody = z.object({ mode: z.enum(['fill', 'check']).optional() });
+export type BrowserLoginRetryBody = z.infer<typeof browserLoginRetryBody>;
+
 export const browserLoginChallenge = z.object({ kind: z.string(), w: z.number().int(), h: z.number().int() });
 
 /** The job's current state (`starting → typing → [challenge ↔ typing] → [otp → typing] → capturing → done|error|cancelled`). */

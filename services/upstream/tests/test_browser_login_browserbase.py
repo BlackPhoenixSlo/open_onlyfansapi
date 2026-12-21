@@ -276,6 +276,53 @@ def test_a_page_that_wont_load_fails_before_anything_is_typed():
     assert email.actions == []
 
 
+class _RetryPage(_FormPage):
+    """A page for `refill`: at `url`, the login form shown once `form_after` navigations happened."""
+
+    def __init__(self, email, password, *, url="https://onlyfans.com/", otp=False, form_after=0):
+        super().__init__(email, password)
+        self.url, self.otp, self.form_after, self.gotos = url, _Field(visible=otp), form_after, []
+        email.visible = form_after == 0
+
+    async def goto(self, url, wait_until=None, timeout=None):
+        self.gotos.append(url)
+        self.url = url
+        self.email.visible = len(self.gotos) >= self.form_after
+
+    def locator(self, sel):
+        return self.otp if sel == OTP_FIELD else super().locator(sel)
+
+
+def test_refill_retypes_the_form_on_screen_without_reloading():
+    email, password = _Field(), _Field()
+    page = _RetryPage(email, password)
+    asyncio.run(_driver(page).refill("e@x.test", "hunter2"))
+    assert (email.value, password.value, page.gotos) == ("e@x.test", "hunter2", [])
+    assert page.submit.actions == ["click"]
+
+
+def test_refill_off_onlyfans_reopens_it_and_never_types_elsewhere():
+    email = _Field()
+    page = _RetryPage(email, _Field(), url="https://evil.example/onlyfans.com", form_after=1)
+    email.visible = True  # a look-alike form on the foreign page must not get the password
+    asyncio.run(_driver(page).refill("e@x.test", "hunter2"))
+    assert page.gotos == ["https://onlyfans.com/"] and email.actions == ["fill"]
+
+
+def test_refill_leaves_the_2fa_prompt_alone():
+    email = _Field()
+    page = _RetryPage(email, _Field(), url="https://onlyfans.com/my/settings", otp=True, form_after=1)
+    asyncio.run(_driver(page).refill("e@x.test", "hunter2"))
+    assert page.gotos == [] and email.actions == [] and page.submit.actions == []
+
+
+def test_refill_with_no_form_anywhere_fails_without_the_password():
+    page = _RetryPage(_Field(), _Field(), form_after=99)
+    with pytest.raises(LoginFormError) as e:
+        asyncio.run(_driver(page).refill("e@x.test", "hunter2"))
+    assert page.gotos == ["https://onlyfans.com/"] and "hunter2" not in str(e.value)
+
+
 # ─── HTTP route: backend=browserbase, a proxy label, success persist + bind ─
 
 class BBFakeDriver(FakeDriver):

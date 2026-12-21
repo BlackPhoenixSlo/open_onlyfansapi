@@ -54,6 +54,8 @@ Who: owner only. Connect OF accounts, set their proxies, and start analytics.
   password; you solve any captcha or 2FA prompt yourself in the dialog. The password is sent once and never stored.
 - **Try Browserbase login**: the same in a remote Browserbase browser, so it works on a phone and needs no extension.
   It works only if the operator set \`BROWSERBASE_API_KEY\` and \`BROWSERBASE_PROJECT_ID\` on the server.
+  When either login sits on one step for 5 seconds, the dialog offers **Fill login again** (types the same email and
+  password again) or, on a verification check, **Check if signed in**.
 - The table shows Display name, Username, Label, ID and Status. Status \`session_expired\` means OF refused the
   session or wants the account's 2FA code: log in again with **Try Browserbase login** or **Browser login** (both
   take the 2FA code), or use **Connect account** with a fresh cURL for the same account.

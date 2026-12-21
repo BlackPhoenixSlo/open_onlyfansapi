@@ -374,6 +374,12 @@ export async function startFakeUpstream(token: string, accounts: FakeAccount[] =
     const job = jobFor({ params: { jobId: (request.params as { id: string }).id }, headers: request.headers }, reply);
     return job ? reply.send(snapshot(job, { state: 'challenge', challenge: { kind: 'turnstile', w: 320, h: 240 } })) : reply;
   });
+  app.post('/login/browser/:id/retry', async (request, reply) => {
+    const job = jobFor({ params: { jobId: (request.params as { id: string }).id }, headers: request.headers }, reply);
+    if (!job) return reply;
+    if (job.otp !== 'none') return reply.status(409).send({ error: { code: 'retry_not_expected', message: 'nothing to fill or check right now (state: otp)' } });
+    return reply.send(snapshot(job, { message: 'filling the OnlyFans login again' }));
+  });
   app.post('/login/browser/:id/cancel', async (request, reply) => {
     const job = jobFor({ params: { jobId: (request.params as { id: string }).id }, headers: request.headers }, reply);
     return job ? reply.send(snapshot(job, { state: 'cancelled' })) : reply;

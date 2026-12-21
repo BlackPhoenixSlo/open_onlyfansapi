@@ -14,10 +14,12 @@ import {
   browserLoginStreamUrl,
   cancelBrowserLogin,
   proxiesQuery,
+  retryBrowserLogin,
   sendBrowserLoginInput,
   startBrowserLogin,
   submitBrowserLoginOtp,
 } from '@/lib/api';
+import { RETRY_AFTER_MS, RETRY_LABEL, retryKey, retryMode, type RetryMode } from './browser-login-retry';
 
 export type BrowserLoginBackend = 'local' | 'browserbase';
 type Started = { jobId: string; streamToken: string };
@@ -297,6 +299,21 @@ function LiveLogin({
   const challenge = job.data?.challenge;
   const terminal = state === 'done' || state === 'error' || state === 'cancelled';
   const liveViewUrl = terminal ? null : job.data?.liveViewUrl;
+
+  const mode = retryMode(state, job.data?.message);
+  const stuckKey = retryKey(jobId, state, job.data?.message);
+  const [elapsedKey, setElapsedKey] = useState<string | null>(null);
+  const retry = useMutation({
+    mutationFn: (m: RetryMode) => retryBrowserLogin(jobId, m),
+    onSuccess: (snap) => queryClient.setQueryData(browserLoginJobQuery(jobId).queryKey, snap),
+  });
+  const resetRetry = retry.reset;
+  useEffect(() => {
+    resetRetry();
+    if (!stuckKey) return;
+    const t = setTimeout(() => setElapsedKey(stuckKey), RETRY_AFTER_MS);
+    return () => clearTimeout(t);
+  }, [stuckKey, resetRetry]);
   return (
     <div className="min-w-0 space-y-4">
       <DialogHeader>
@@ -305,6 +322,19 @@ function LiveLogin({
           {(liveViewUrl && state && STATE_TEXT[state]) || job.data?.message || state || 'Starting'}
         </DialogDescription>
       </DialogHeader>
+
+      {mode && stuckKey !== null && elapsedKey === stuckKey && (
+        <div className="space-y-1">
+          <Button type="button" variant="secondary" className="w-full sm:w-auto" onClick={() => retry.mutate(mode)} disabled={retry.isPending}>
+            {retry.isPending ? 'Working…' : RETRY_LABEL[mode]}
+          </Button>
+          {retry.error && (
+            <p role="alert" className="text-sm text-destructive">
+              {retry.error.message}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Unmounted off the prompt and keyed by job: leaving the prompt or a new job clears the code and its error. */}
       {state === 'otp' && <OtpForm key={jobId} jobId={jobId} checking={job.data?.otpChecking ?? false} rejected={job.data?.otpError ?? null} />}

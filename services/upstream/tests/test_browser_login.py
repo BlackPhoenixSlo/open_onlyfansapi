@@ -43,6 +43,9 @@ class FakeDriver:
     async def submit_credentials(self, email, password):
         self.credentials = (email, password)
 
+    async def refill(self, email, password):
+        self.refills = [*getattr(self, "refills", []), (email, password)]
+
     async def observe(self):
         return self.script.pop(0) if len(self.script) > 1 else self.script[0]
 
@@ -229,6 +232,131 @@ def test_one_live_job_per_principal_and_started_principal_check():
     asyncio.run(scenario())
 
 
+async def _until(cond, tries=5000):
+    for _ in range(tries):
+        if cond():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition never held")
+
+
+def test_fill_retypes_the_login_the_job_was_started_with():
+    async def scenario():
+        driver = FakeDriver([Observation("working")])
+        job = LoginManager(lambda: driver, _ok_finalize).start(
+            principal="t", email="e@x.test", password="hunter2", proxy_url=None)
+        await _wait_state(job, State.TYPING)
+        await _until(lambda: driver.credentials)
+        job.ask_retry("fill")
+        await _until(lambda: getattr(driver, "refills", None))
+        assert driver.refills == [("e@x.test", "hunter2")]
+        assert job.message == browser_login.RETRY_FILLING
+        assert "hunter2" not in json.dumps(job.snapshot())
+        await job.cancel()
+        assert (job._email, job._password) == ("", "")
+
+    asyncio.run(scenario())
+
+
+def test_check_and_a_challenge_never_retype(monkeypatch):
+    async def scenario():
+        monkeypatch.setattr(browser_login, "POLL_INTERVAL_S", 30)
+        driver = FakeDriver([Observation("working")])
+        seen = []
+
+        async def observe():
+            seen.append(1)
+            return driver.script[0]
+
+        driver.observe = observe
+        job = LoginManager(lambda: driver, _ok_finalize).start(principal="t", email="e", password="pw", proxy_url=None)
+        await _until(lambda: seen)
+        job.ask_retry("check")
+        await _until(lambda: len(seen) == 2)  # woke well before the 30 s poll
+        assert getattr(driver, "refills", None) is None
+
+        driver.script[0] = Observation("challenge", Challenge("turnstile"))
+        job._wake.set()
+        await _wait_state(job, State.CHALLENGE)
+        job.ask_retry("fill")
+        assert job._retry_mode == "check"
+        await _until(lambda: len(seen) == 4)
+        assert getattr(driver, "refills", None) is None and job._retry_mode is None
+        await job.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_retry_only_while_typing_or_on_a_challenge():
+    async def scenario():
+        driver = PromptDriver()
+        job = LoginManager(lambda: driver, _ok_finalize).start(principal="t", email="e", password="pw", proxy_url=None)
+        await _wait_state(job, State.OTP)
+        with pytest.raises(browser_login.RetryConflict, match="state: otp"):
+            job.ask_retry("fill")
+        with pytest.raises(ValueError, match="'fill' or 'check'"):
+            job.ask_retry("solve")
+        await job.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_refill_says_so_without_the_password(caplog):
+    class Stuck(FakeDriver):
+        async def refill(self, email, password):
+            raise RuntimeError(f"fill {password!r} timed out")
+
+    async def scenario():
+        driver = Stuck([Observation("working")])
+        job = LoginManager(lambda: driver, _ok_finalize).start(principal="t", email="e", password="hunter2", proxy_url=None)
+        await _until(lambda: driver.credentials)
+        with caplog.at_level("DEBUG"):
+            job.ask_retry()
+            await _until(lambda: job.message == browser_login.RETRY_NOT_FILLED)
+        assert job.state is State.TYPING
+        assert "hunter2" not in caplog.text
+        await job.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_a_first_fill_that_fails_while_a_fill_is_asked_fills_again():
+    class SlowForm(FakeDriver):
+        def __init__(self, script):
+            super().__init__(script)
+            self.form = asyncio.Event()
+
+        async def submit_credentials(self, email, password):
+            await self.form.wait()
+            raise RuntimeError(f"the login form did not appear ({password})")
+
+    async def scenario():
+        driver = SlowForm([Observation("working")])
+        job = LoginManager(lambda: driver, _ok_finalize).start(principal="t", email="e", password="hunter2", proxy_url=None)
+        await _wait_state(job, State.TYPING)
+        job.ask_retry("fill")
+        driver.form.set()
+        await _until(lambda: getattr(driver, "refills", None))
+        assert driver.refills == [("e", "hunter2")] and not job.terminal
+        await job.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_an_error_after_the_submit_is_scrubbed_of_the_password():
+    class Leaky(FakeDriver):
+        async def harvest(self):
+            raise RuntimeError("cookie jar had hunter2 in it")
+
+    async def scenario():
+        job = LoginManager(lambda: Leaky([Observation("ready")]), _ok_finalize).start(
+            principal="t", email="e", password="hunter2", proxy_url=None)
+        await job._task
+        assert job.state is State.ERROR and "hunter2" not in job.error and "***" in job.error
+
+    asyncio.run(scenario())
+
+
 def test_stream_token_gates_the_sse_subscriber():
     async def scenario():
         driver = FakeDriver([Observation("challenge", Challenge("turnstile"))])
@@ -342,3 +470,26 @@ def test_stream_needs_the_token_and_streams_sse(client):
     datas = [json.loads(line[len("data: "):]) for line in r.text.splitlines() if line.startswith("data: ")]
     assert datas and datas[-1]["state"] == "done"
     assert datas[-1]["frame"]["w"] == 320  # a screencast frame rode along
+
+
+def test_the_retry_route_checks_the_owner_and_the_state(client, monkeypatch):
+    monkeypatch.setattr(upstream.supervisor, "require_proxy", False)
+    client.fake.script = [Observation("working")]
+    job_id = client.post("/login/browser/start", headers={**AUTH, **PRINCIPAL},
+                         json={"email": "e", "password": "hunter2"}).json()["jobId"]
+    _poll_until(client, job_id, "typing")
+
+    def retry(body, principal=PRINCIPAL, jid=job_id):
+        return client.post(f"/login/browser/{jid}/retry", headers={**AUTH, **principal}, json=body)
+
+    r = retry({}, jid="nope")
+    assert (r.status_code, r.json()["error"]["code"]) == (404, "job_not_found")
+    r = retry({"mode": "fill"}, principal={"x-login-principal": "team-2"})
+    assert (r.status_code, r.json()["error"]["code"]) == (403, "job_forbidden")
+    assert retry({"mode": "solve"}).status_code == 422
+    r = retry({"mode": "fill"})
+    assert r.status_code == 200 and r.json()["state"] == "typing" and "hunter2" not in r.text
+    client.post(f"/login/browser/{job_id}/cancel", headers={**AUTH, **PRINCIPAL})
+    _poll_until(client, job_id, "cancelled")
+    r = retry({"mode": "check"})
+    assert (r.status_code, r.json()["error"]["code"]) == (409, "retry_not_expected")

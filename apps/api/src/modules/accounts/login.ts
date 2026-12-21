@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { browserLoginInputBody, browserLoginOtpBody, browserLoginStartBody } from '../../contracts.js';
+import { browserLoginInputBody, browserLoginOtpBody, browserLoginRetryBody, browserLoginStartBody } from '../../contracts.js';
 import { AppError } from '../../lib/errors.js';
 import { assertTeamLinked } from '../../lib/team-link.js';
 import { passThrough } from '../../lib/upstream.js';
@@ -33,6 +33,7 @@ const JOB_TTL_MS = 11 * 60_000; // a little past the upstream's ~10-minute expir
  *
  * A 2FA code goes to `/otp` (not `/input`): the upstream types it into OnlyFans' prompt and the status says
  * `otpChecking` until OnlyFans answers. Its body is never logged here, and no error (ours or the upstream's) echoes it.
+ * `/retry` nudges a job stuck typing (`fill` retypes the login it was started with) or on a challenge (`check`).
  */
 export default async function accountsLoginRoutes(app: FastifyInstance) {
   const jobs = new Map<string, JobRecord>();
@@ -140,6 +141,18 @@ export default async function accountsLoginRoutes(app: FastifyInstance) {
         return passThrough(
           reply,
           await app.upstream.browserLoginOtp(request.params.jobId, JSON.stringify(request.body), request.session.teamId, request.id),
+        );
+      },
+    );
+
+    s.post(
+      '/browser/:jobId/retry',
+      { schema: { tags: ['dashboard'], params: z.object({ jobId: z.string() }), body: browserLoginRetryBody } },
+      async (request, reply) => {
+        owned(request.params.jobId, request.session.teamId);
+        return passThrough(
+          reply,
+          await app.upstream.browserLoginRetry(request.params.jobId, JSON.stringify(request.body), request.session.teamId, request.id),
         );
       },
     );

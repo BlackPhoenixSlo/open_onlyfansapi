@@ -142,6 +142,31 @@ describe('job routes are scoped to the workspace that started them', () => {
   });
 });
 
+describe('POST /api/accounts/login/browser/:jobId/retry', () => {
+  it('forwards the mode for the workspace that started the job and passes the state check through', async () => {
+    const { jobId } = (await start({ email: 'e@x.test', password: 'retry-secret', backend: 'browserbase' })).json();
+    const retry = (payload: unknown, headers: Record<string, string> = dashboard(linked.cookie), id: string = jobId) =>
+      app.inject({ method: 'POST', url: `/api/accounts/login/browser/${id}/retry`, headers, payload: payload as object });
+    const code = (res: Awaited<ReturnType<typeof retry>>) => [res.statusCode, res.json().error?.code];
+
+    expect(code(await retry({ mode: 'fill' }, dashboard(other.cookie)))).toEqual([403, 'job_forbidden']);
+    expect(code(await retry({ mode: 'fill' }, dashboard(linked.cookie), 'no-such-job'))).toEqual([404, 'job_not_found']);
+    expect(code(await retry({ mode: 'fill' }, { cookie: linked.cookie }))).toEqual([403, 'csrf_failed']);
+    expect(code(await retry({ mode: 'solve' }))).toEqual([400, 'validation_error']);
+
+    const ok = await retry({ mode: 'fill' });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ state: 'typing', message: 'filling the OnlyFans login again' });
+    expect(ok.body).not.toContain('retry-secret');
+    const call = upstream.requests.filter((r) => r.url === `/login/browser/${jobId}/retry`).at(-1)!;
+    expect(call.headers['x-login-principal']).toBe(linked.teamId);
+    expect(JSON.parse(call.body!)).toEqual({ mode: 'fill' });
+
+    const { jobId: onPrompt } = (await start({ email: 'otp@x.test', password: 'pw', backend: 'browserbase' })).json();
+    expect(code(await retry({ mode: 'check' }, dashboard(linked.cookie), onPrompt))).toEqual([409, 'retry_not_expected']);
+  });
+});
+
 describe('POST /api/accounts/login/browser/:jobId/otp', () => {
   const CODE = '739218';
   const WRONG = '104857';
