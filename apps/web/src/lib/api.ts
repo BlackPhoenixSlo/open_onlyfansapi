@@ -7,6 +7,8 @@ import type {
   BrowserLoginStartBody,
   BulkProxiesBody,
   BulkProxiesResult,
+  ConnectSessionPreview,
+  ConnectSessionStartBody,
   DeliveryStatus,
   ErrorBody,
   GatewayEvent,
@@ -146,6 +148,54 @@ export const cancelBrowserLogin = (jobId: string) =>
 /** EventSource (same-origin, cookie-free): the per-job stream token rides in the query string. */
 export const browserLoginStreamUrl = (jobId: string, token: string) =>
   `/api/accounts/login/browser/${encodeURIComponent(jobId)}/stream?token=${encodeURIComponent(token)}`;
+
+/** Hosted/embedded creator login (`/connect/:token`): preview, start, poll, input, 2FA, retry, cancel, SSE. */
+export const connectSessionPreviewQuery = (token: string) =>
+  queryOptions({
+    queryKey: ['connect-session', token],
+    queryFn: () => api<ConnectSessionPreview>(`/api/connect/${encodeURIComponent(token)}`),
+    retry: false,
+  });
+
+export const startConnectLogin = (token: string, body: ConnectSessionStartBody) =>
+  api<BrowserLoginStarted>(`/api/connect/${encodeURIComponent(token)}/start`, { method: 'POST', body });
+
+export const connectLoginJobQuery = (token: string, jobId: string) =>
+  queryOptions({
+    queryKey: ['connect-login', token, jobId],
+    queryFn: () => api<BrowserLoginJob>(`/api/connect/${encodeURIComponent(token)}/jobs/${encodeURIComponent(jobId)}`),
+    refetchInterval: (query) => {
+      const state = query.state.data?.state;
+      return state === 'done' || state === 'error' || state === 'cancelled' ? false : 1000;
+    },
+    gcTime: 0,
+  });
+
+export const sendConnectLoginInput = (token: string, jobId: string, body: BrowserLoginInputBody) =>
+  api<BrowserLoginJob>(`/api/connect/${encodeURIComponent(token)}/jobs/${encodeURIComponent(jobId)}/input`, {
+    method: 'POST',
+    body,
+  });
+
+export const submitConnectLoginOtp = (token: string, jobId: string, code: string) =>
+  api<BrowserLoginJob>(`/api/connect/${encodeURIComponent(token)}/jobs/${encodeURIComponent(jobId)}/otp`, {
+    method: 'POST',
+    body: { code },
+  });
+
+export const retryConnectLogin = (token: string, jobId: string, mode: 'fill' | 'check') =>
+  api<BrowserLoginJob>(`/api/connect/${encodeURIComponent(token)}/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: 'POST',
+    body: { mode },
+  });
+
+export const cancelConnectLogin = (token: string, jobId: string) =>
+  api<BrowserLoginJob>(`/api/connect/${encodeURIComponent(token)}/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+
+export const connectLoginStreamUrl = (token: string, jobId: string, streamToken: string) =>
+  `/api/connect/${encodeURIComponent(token)}/jobs/${encodeURIComponent(jobId)}/stream?streamToken=${encodeURIComponent(streamToken)}`;
 
 /** The workspace's members, the owner first (owner only). */
 export const teamMembersQuery = queryOptions({

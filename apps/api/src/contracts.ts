@@ -224,6 +224,77 @@ export type BrowserLoginJob = z.infer<typeof browserLoginJob>;
 export const browserLoginStarted = browserLoginJob.extend({ streamToken: z.string() });
 export type BrowserLoginStarted = z.infer<typeof browserLoginStarted>;
 
+export const connectSessionBackend = z.enum(['local', 'browserbase']);
+export type ConnectSessionBackend = z.infer<typeof connectSessionBackend>;
+
+export const connectSessionStatus = z.enum(['pending', 'connected', 'expired', 'revoked']);
+export type ConnectSessionStatus = z.infer<typeof connectSessionStatus>;
+
+const safeRedirectUrl = z
+  .string()
+  .trim()
+  .url()
+  .max(2048)
+  .refine((u) => {
+    const { protocol } = new URL(u);
+    return protocol === 'https:' || protocol === 'http:';
+  }, 'redirectUrl must be http:// or https://');
+
+/** `POST /v1/connect-sessions`: mint a hosted/embeddable creator login link for this workspace. */
+export const createConnectSessionBody = z.object({
+  backend: connectSessionBackend.default('browserbase'),
+  proxyLabel: z.string().trim().min(1).max(200).optional(),
+  redirectUrl: safeRedirectUrl.optional(),
+  externalId: z.string().trim().min(1).max(128).optional(),
+  ttlSeconds: z.number().int().min(300).max(7200).default(1800),
+});
+export type CreateConnectSessionBody = z.input<typeof createConnectSessionBody>;
+
+export const connectSession = z.object({
+  id: z.string(),
+  status: connectSessionStatus,
+  backend: connectSessionBackend,
+  proxyLabel: z.string().nullable(),
+  redirectUrl: z.string().nullable(),
+  externalId: z.string().nullable(),
+  accountId: z.number().int().nullable(),
+  username: z.string().nullable(),
+  createdAt: z.string(),
+  expiresAt: z.string(),
+  connectedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+});
+export type ConnectSession = z.infer<typeof connectSession>;
+
+export const createdConnectSession = z.object({
+  session: connectSession,
+  url: z.string(),
+});
+export type CreatedConnectSession = z.infer<typeof createdConnectSession>;
+
+/** Public preview returned by `GET /api/connect/:token` (no workspace internals or proxy labels). */
+export const connectSessionPreview = z.object({
+  id: z.string(),
+  workspace: z.object({ name: z.string() }),
+  status: connectSessionStatus,
+  backend: connectSessionBackend,
+  hasProxy: z.boolean(),
+  redirectUrl: z.string().nullable(),
+  externalId: z.string().nullable(),
+  accountId: z.number().int().nullable(),
+  username: z.string().nullable(),
+  expiresAt: z.string(),
+});
+export type ConnectSessionPreview = z.infer<typeof connectSessionPreview>;
+
+/** `POST /api/connect/:token/start`: creator submits OnlyFans credentials (never logged). */
+export const connectSessionStartBody = z.object({
+  email: z.string().trim().min(1).max(320),
+  password: z.string().min(1).max(1024),
+  proxy: z.string().trim().min(1).max(2048).optional(),
+});
+export type ConnectSessionStartBody = z.infer<typeof connectSessionStartBody>;
+
 export const whoami = z.object({
   team: z.object({
     id: z.string(),

@@ -44,6 +44,8 @@ describe('openapi', () => {
     // `/of-accounts` (not under `/of/`), dashboard routes and the proxy wildcard are not published.
     expect(Object.keys(spec.paths).sort()).toEqual([
       '/v1/accounts',
+      '/v1/connect-sessions',
+      '/v1/connect-sessions/{id}',
       '/v1/events',
       ...STATS_PATHS,
       ...WEBHOOK_PATHS,
@@ -158,7 +160,15 @@ describe('openapi', () => {
       const res = await down.inject({ method: 'GET', url: '/openapi.json' });
       expect(res.statusCode).toBe(200);
       expect(res.headers['x-upstream-spec']).toBe('unavailable');
-      expect(Object.keys(res.json().paths).sort()).toEqual(['/v1/accounts', '/v1/events', ...STATS_PATHS, ...WEBHOOK_PATHS, '/v1/whoami']);
+      expect(Object.keys(res.json().paths).sort()).toEqual([
+        '/v1/accounts',
+        '/v1/connect-sessions',
+        '/v1/connect-sessions/{id}',
+        '/v1/events',
+        ...STATS_PATHS,
+        ...WEBHOOK_PATHS,
+        '/v1/whoami',
+      ]);
     } finally {
       await down.close();
     }

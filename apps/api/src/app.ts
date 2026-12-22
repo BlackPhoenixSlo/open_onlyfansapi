@@ -11,6 +11,8 @@ import { newId } from './lib/ids.js';
 import accountsConnectRoutes from './modules/accounts/connect.js';
 import accountsLoginRoutes from './modules/accounts/login.js';
 import accountsRoutes from './modules/accounts/routes.js';
+import connectPublicRoutes from './modules/connect/public-routes.js';
+import connectV1Routes from './modules/connect/v1-routes.js';
 import helpRoutes from './modules/help/routes.js';
 import keysRoutes from './modules/keys/routes.js';
 import { captureRequestLogs } from './modules/logs/capture.js';
@@ -46,9 +48,9 @@ export type AppOptions = {
   stream?: StreamOptions;
 };
 
-/** An invite token is a credential (plan-team §1.3): log lines show `/api/invites/<redacted>…` and `/invite/<redacted>`. */
+/** An invite or connect-session token is a credential: log lines redact it in the URL. */
 function redactUrl(url: string): string {
-  return url.replace(/^(\/api\/invites\/|\/invite\/)[^/?#]+/, '$1<redacted>');
+  return url.replace(/^(\/api\/invites\/|\/invite\/|\/api\/connect\/|\/connect\/)[^/?#]+/, '$1<redacted>');
 }
 
 /** Fastify's default `req` log fields, with the URL redacted. */
@@ -107,6 +109,7 @@ export async function buildApp(opts: AppOptions = {}) {
   await app.register(logsRoutes, { prefix: '/api/logs' });
   await app.register(accountsConnectRoutes, { prefix: '/api/accounts' });
   await app.register(accountsLoginRoutes, { prefix: '/api/accounts/login' });
+  await app.register(connectPublicRoutes, { prefix: '/api/connect' });
   await app.register(proxiesRoutes, { prefix: '/api' });
   await app.register(usageRoutes, { prefix: '/api' });
   await app.register(webhookStreamRoutes, { ...opts.stream, prefix: '/api' });
@@ -131,6 +134,7 @@ export async function buildApp(opts: AppOptions = {}) {
       });
       await v1.register(whoamiRoutes);
       await v1.register(accountsRoutes);
+      await v1.register(connectV1Routes);
       await v1.register(webhooksRoutes);
       await v1.register(realtimeRoutes);
       await v1.register(eventsRoutes);

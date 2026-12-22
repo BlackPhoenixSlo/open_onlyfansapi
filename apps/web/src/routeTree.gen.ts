@@ -25,6 +25,7 @@ import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppStatsRouteImport } from './routes/_app/stats'
 import { Route as AppTeamRouteImport } from './routes/_app/team'
 import { Route as AppUsageRouteImport } from './routes/_app/usage'
+import { Route as ConnectTokenRouteImport } from './routes/connect.$token'
 import { Route as InviteTokenRouteImport } from './routes/invite.$token'
 import { Route as AppLogsIndexRouteImport } from './routes/_app/logs.index'
 import { Route as AppLogsIdRouteImport } from './routes/_app/logs.$id'
@@ -110,6 +111,11 @@ const AppUsageRoute = AppUsageRouteImport.update({
   path: '/usage',
   getParentRoute: () => AppRoute,
 } as any)
+const ConnectTokenRoute = ConnectTokenRouteImport.update({
+  id: '/connect/$token',
+  path: '/connect/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const InviteTokenRoute = InviteTokenRouteImport.update({
   id: '/invite/$token',
   path: '/invite/$token',
@@ -152,6 +158,7 @@ export interface FileRoutesByFullPath {
   '/stats': typeof AppStatsRoute
   '/team': typeof AppTeamRoute
   '/usage': typeof AppUsageRoute
+  '/connect/$token': typeof ConnectTokenRoute
   '/invite/$token': typeof InviteTokenRoute
   '/logs/$id': typeof AppLogsIdRoute
   '/webhooks/$id': typeof AppWebhooksIdRoute
@@ -174,6 +181,7 @@ export interface FileRoutesByTo {
   '/stats': typeof AppStatsRoute
   '/team': typeof AppTeamRoute
   '/usage': typeof AppUsageRoute
+  '/connect/$token': typeof ConnectTokenRoute
   '/invite/$token': typeof InviteTokenRoute
   '/logs/$id': typeof AppLogsIdRoute
   '/webhooks/$id': typeof AppWebhooksIdRoute
@@ -198,6 +206,7 @@ export interface FileRoutesById {
   '/_app/stats': typeof AppStatsRoute
   '/_app/team': typeof AppTeamRoute
   '/_app/usage': typeof AppUsageRoute
+  '/connect/$token': typeof ConnectTokenRoute
   '/invite/$token': typeof InviteTokenRoute
   '/_app/logs/$id': typeof AppLogsIdRoute
   '/_app/webhooks/$id': typeof AppWebhooksIdRoute
@@ -222,6 +231,7 @@ export interface FileRouteTypes {
     | '/stats'
     | '/team'
     | '/usage'
+    | '/connect/$token'
     | '/invite/$token'
     | '/logs/$id'
     | '/webhooks/$id'
@@ -244,6 +254,7 @@ export interface FileRouteTypes {
     | '/stats'
     | '/team'
     | '/usage'
+    | '/connect/$token'
     | '/invite/$token'
     | '/logs/$id'
     | '/webhooks/$id'
@@ -267,6 +278,7 @@ export interface FileRouteTypes {
     | '/_app/stats'
     | '/_app/team'
     | '/_app/usage'
+    | '/connect/$token'
     | '/invite/$token'
     | '/_app/logs/$id'
     | '/_app/webhooks/$id'
@@ -281,6 +293,7 @@ export interface RootRouteChildren {
   LoginRoute: typeof LoginRoute
   RegisterRoute: typeof RegisterRoute
   ResetPasswordRoute: typeof ResetPasswordRoute
+  ConnectTokenRoute: typeof ConnectTokenRoute
   InviteTokenRoute: typeof InviteTokenRoute
 }
 
@@ -398,6 +411,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppUsageRouteImport
       parentRoute: typeof AppRoute
     }
+    '/connect/$token': {
+      id: '/connect/$token'
+      path: '/connect/$token'
+      fullPath: '/connect/$token'
+      preLoaderRoute: typeof ConnectTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/invite/$token': {
       id: '/invite/$token'
       path: '/invite/$token'
@@ -479,6 +499,7 @@ const rootRouteChildren: RootRouteChildren = {
   LoginRoute: LoginRoute,
   RegisterRoute: RegisterRoute,
   ResetPasswordRoute: ResetPasswordRoute,
+  ConnectTokenRoute: ConnectTokenRoute,
   InviteTokenRoute: InviteTokenRoute,
 }
 export const routeTree = rootRouteImport

@@ -57,6 +57,32 @@ export const teamInvite = pgTable(
   (t) => [index('team_invite_team_id_idx').on(t.teamId)],
 );
 
+/**
+ * A hosted creator-login session (`cs_…`). Only the token's SHA-256 is stored. Created via `/v1/connect-sessions`
+ * and driven at `/connect/<token>` (standalone or embedded in an iframe) without a dashboard login.
+ */
+export const connectSession = pgTable(
+  'connect_session',
+  {
+    id: text('id').primaryKey(),
+    teamId: text('team_id')
+      .notNull()
+      .references(() => organization.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull().unique(),
+    backend: text('backend', { enum: ['local', 'browserbase'] }).notNull().default('browserbase'),
+    proxyLabel: text('proxy_label'),
+    redirectUrl: text('redirect_url'),
+    externalId: text('external_id'),
+    accountId: integer('account_id'),
+    username: text('username'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    connectedAt: timestamp('connected_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index('connect_session_team_id_idx').on(t.teamId)],
+);
+
 /** One row per authenticated `/v1` request. `id` is the request id (`req_…`, also the `x-request-id` header). */
 export const requestLog = pgTable(
   'request_log',
