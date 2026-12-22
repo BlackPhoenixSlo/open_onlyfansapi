@@ -2,8 +2,11 @@
 // One gateway process (plan-v4 §1.3).
 import type { DeliveryNotice, GatewayEvent } from '../contracts.js';
 
-/** An upstream event with the workspace that owns its account (`account_workspace`). */
-export type BusEvent = GatewayEvent & { accountId: number; teamId: string };
+/**
+ * An upstream event with the workspace that owns its account (`account_workspace`), its ledger `seq` when stored, and
+ * `payloadJson`, the payload's exact JSON text when parsing `data` may have changed a numeric literal.
+ */
+export type BusEvent = GatewayEvent & { accountId: number; teamId: string; seq?: number; payloadJson?: string };
 
 /** A finished webhook delivery attempt, for the open dashboard streams of the endpoint's workspace. */
 export type DeliveryMessage = { teamId: string; notice: DeliveryNotice };

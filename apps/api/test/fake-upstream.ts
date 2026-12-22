@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import websocket, { type WebSocket } from '@fastify/websocket';
@@ -177,7 +178,21 @@ const offered = (header: string | string[] | undefined) => String(header ?? '').
 export async function startFakeUpstream(token: string, accounts: FakeAccount[] = [], opts: { port?: number; host?: string } = {}) {
   const requests: Recorded[] = [];
   /** Test switches: make `/docs/json` answer 500; make `/ws` sockets accepted from now on never answer a close; serve OF data. */
-  const state: { specFails: boolean; ignoreClose: boolean; of: FakeOf | null } = { specFails: false, ignoreClose: false, of: null };
+  const state: {
+    specFails: boolean;
+    ignoreClose: boolean;
+    uploadFails: boolean;
+    uploadBytes: number;
+    uploadDelayMs: number;
+    of: FakeOf | null;
+  } = {
+    specFails: false,
+    ignoreClose: false,
+    uploadFails: false,
+    uploadBytes: 0,
+    uploadDelayMs: 0,
+    of: null,
+  };
   /** Open `/ws` sockets, and how many were ever accepted. */
   const sockets = new Set<WebSocket>();
   const ws = { connections: 0, maxOpen: 0 };
@@ -211,7 +226,22 @@ export async function startFakeUpstream(token: string, accounts: FakeAccount[] =
   ];
   const app = Fastify({ forceCloseConnections: true });
   await app.register(websocket, { options: { handleProtocols: (p) => (p.has('bearer') ? 'bearer' : false) } });
-  app.addContentTypeParser('audio/webm', { parseAs: 'buffer', bodyLimit: 25 * 1024 * 1024 }, (_req, body, done) => done(null, body));
+  // Media bodies are hashed as they stream in, never held: `body` records `sha256:<hex>:<bytes>`.
+  app.addContentTypeParser(/^(image|audio|video)\//, async (_req: unknown, payload: AsyncIterable<Buffer>) => {
+    const hash = createHash('sha256');
+    let bytes = 0;
+    for await (const chunk of payload) {
+      hash.update(chunk);
+      bytes += chunk.length;
+      state.uploadBytes += chunk.length;
+    }
+    return { digest: `sha256:${hash.digest('hex')}:${bytes}` };
+  });
+  app.post('/of/media/upload', async (request, reply) => {
+    if (state.uploadDelayMs) await new Promise((r) => setTimeout(r, state.uploadDelayMs));
+    if (state.uploadFails) return reply.status(502).send({ error: { code: 'upload_storage_failed' } });
+    return { size: 0, media_id: 5, send_with: [5], deduped: true, upload_id: 'u-1' };
+  });
   app.get('/of/media/download/77', async (request, reply) => {
     if (request.headers.range !== 'bytes=1-2') return reply.code(416).send();
     return reply.code(206).header('content-range', 'bytes 1-2/3').type('audio/webm').send(Buffer.from([0, 255]));
@@ -221,7 +251,7 @@ export async function startFakeUpstream(token: string, accounts: FakeAccount[] =
 
   app.addHook('onRequest', async (request, reply) => {
     requests.push({ method: request.method, url: request.url, headers: request.headers, body: null });
-    if (request.url === '/ws') {
+    if (request.url.split('?')[0] === '/ws') {
       const protocols = offered(request.headers['sec-websocket-protocol']);
       if (!protocols.includes('bearer') || !protocols.includes(`bearer.${token}`)) {
         return reply.status(401).send({ error: 'UNAUTHORIZED' });
@@ -231,7 +261,8 @@ export async function startFakeUpstream(token: string, accounts: FakeAccount[] =
     if (request.headers.authorization !== `Bearer ${token}`) return reply.status(401).send({ error: 'UNAUTHORIZED' });
   });
   app.addHook('preHandler', async (request) => {
-    requests.at(-1)!.body = Buffer.isBuffer(request.body) ? request.body.toString('base64') : typeof request.body === 'string' ? request.body : null;
+    const digest = (request.body as { digest?: string } | null)?.digest;
+    requests.at(-1)!.body = digest ?? (typeof request.body === 'string' ? request.body : null);
   });
 
   app.get('/docs/json', async (_request, reply) => (state.specFails ? reply.status(500).send({ error: 'boom' }) : UPSTREAM_SPEC));

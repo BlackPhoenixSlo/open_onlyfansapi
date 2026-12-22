@@ -51,7 +51,7 @@ export async function signUp(app: FastifyInstance, email: string, { linked = fal
 export async function createKey(
   app: FastifyInstance,
   cookie: string,
-  body: { name?: string; scope?: 'read' | 'write'; allowedAccountIds?: number[] | null } = {},
+  body: { name?: string; scope?: 'read' | 'write'; allowedAccountIds?: number[] | null; sandbox?: boolean } = {},
 ) {
   const res = await app.inject({
     method: 'POST',

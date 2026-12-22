@@ -133,7 +133,9 @@ Leave the rest as `.env.example` sets it:
 | `OF_REQUIRE_PROXY` | `false` | Accounts without their own proxy connect from the VPS IP. Set `true` to refuse such accounts. |
 | `STATIC_PARAM` | empty | OF's static signing parameter. Set it here once, or pass `--static-param` per account in §7. |
 | `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID` | empty | Turn on **Try Browserbase login** on the Accounts page: a Browserbase browser logs the account in and you solve any Cloudflare / 2FA check in its live view. It runs on Browserbase's managed proxies; the account's own proxy is bound only after the login. Empty = that option answers 503. |
+| `WS_REPLAY_FRAMES` | `1000` | Events the upstream keeps in memory (at most 32 MiB) for the gateway: after a short disconnect the gateway gets the ones it missed. Older ones are lost, logged as `upstream event gap` and counted in `/healthz` (`upstreamEvents.gaps`). |
 | `EVENT_RETENTION_DAYS` | `365` | Days of the event ledger behind `/v1/stats`. |
+| `EVENT_PAYLOAD_RETENTION_DAYS` | `7` | Days after ingest `GET /v1/events` can replay event payloads. At most `EVENT_RETENTION_DAYS`, or the API does not start. |
 | `HELP_DEEPSEEK_API_KEY` | empty | A DeepSeek API key turns on the dashboard's help assistant (a chat button bottom-right, 100 model calls per workspace per UTC day, failed ones included). Empty = no assistant. |
 
 `UPSTREAM_TOKEN` may contain only letters, digits and `-._~`, and needs at least 16 characters: it also travels as
@@ -326,7 +328,8 @@ Postgres is pinned to 17. A major version upgrade needs a dump and a restore int
 
 ### Upstream sessions and proxies
 
-`upstream_data` is credentials in plain files, so its backup is encrypted before it touches the disk. Create a
+`upstream_data` is credentials in plain files, so its backup is encrypted before it touches the disk. It skips
+`uploads/`, the temp files of uploads in flight. Create a
 key once and keep a copy **off the VPS** (a password manager); without it the backups cannot be read:
 
 ```sh
@@ -337,7 +340,7 @@ Back up:
 
 ```sh
 cd /opt/gateway/deploy
-docker compose exec -T upstream tar -C /data -cz . \
+docker compose exec -T upstream tar -C /data --exclude=./uploads -cz . \
   | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:/root/.upstream-backup-key \
   > "/root/backups/upstream-$(date +%F).tar.gz.enc"
 ```
@@ -345,7 +348,7 @@ docker compose exec -T upstream tar -C /data -cz . \
 Daily at 03:20 via cron:
 
 ```cron
-20 3 * * * cd /opt/gateway/deploy && /usr/bin/docker compose exec -T upstream tar -C /data -cz . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:/root/.upstream-backup-key > /root/backups/upstream-$(date +\%F).tar.gz.enc 2>>/root/backups/cron.log
+20 3 * * * cd /opt/gateway/deploy && /usr/bin/docker compose exec -T upstream tar -C /data --exclude=./uploads -cz . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:/root/.upstream-backup-key > /root/backups/upstream-$(date +\%F).tar.gz.enc 2>>/root/backups/cron.log
 ```
 
 Restore (replaces the account files it contains; the upstream restarts its pumps on start):

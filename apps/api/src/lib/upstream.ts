@@ -1,3 +1,6 @@
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { pipeline, Readable } from 'node:stream';
 import type { FastifyReply } from 'fastify';
 import { AppError } from './errors.js';
 
@@ -18,8 +21,16 @@ export type ForwardRequest = {
   method: string;
   /** Allow-listed by the proxy: never the client's `authorization`, `cookie` or `host`. */
   headers: Record<string, string>;
-  body?: string | Buffer;
+  /** A Readable is an upload, streamed with backpressure and a longer timeout. */
+  body?: string | Buffer | Readable;
 };
+
+/** Upload timeout: a 1 GiB body at ~1.2 MB/s, plus the upstream's storage round trip. */
+const STREAM_TIMEOUT_MS = 15 * 60_000;
+/** The upstream ends a keyed send by this deadline (`idempotency.SEND_DEADLINE_S`): it reads the chat before it
+ * sends, so its 202 `uncertain` can come after more than one platform call. */
+export const UPSTREAM_SEND_DEADLINE_MS = 60_000;
+const KEYED_SEND = /^\/chats\/\d+\/messages(\?|$)/;
 
 export interface Upstream {
   /** `GET {origin}/of-accounts` → JSON array of account rows (whitelisted by `modules/accounts`). */
@@ -72,23 +83,54 @@ export function createUpstream(opts: { url: string; token: string; timeoutMs: nu
    */
   async function request(
     url: URL,
-    init: { method?: string; headers?: Record<string, string>; body?: string | Buffer } = {},
+    init: { method?: string; headers?: Record<string, string>; body?: string | Buffer | Readable; timeoutMs?: number } = {},
   ): Promise<UpstreamResponse> {
+    const stream = init.body instanceof Readable ? init.body : null;
     try {
+      if (stream) return await send(url, { ...init.headers, authorization: `Bearer ${opts.token}` }, init.method ?? 'POST', stream);
       const res = await fetch(url, {
         method: init.method ?? 'GET',
         headers: { ...init.headers, authorization: `Bearer ${opts.token}` },
         body: Buffer.isBuffer(init.body) ? new Uint8Array(init.body) : init.body,
         redirect: 'manual',
-        signal: AbortSignal.timeout(Buffer.isBuffer(init.body) ? Math.max(opts.timeoutMs, 180_000) : opts.timeoutMs),
+        signal: AbortSignal.timeout(init.timeoutMs ?? (Buffer.isBuffer(init.body) ? Math.max(opts.timeoutMs, 180_000) : opts.timeoutMs)),
       });
       return { status: res.status, ok: res.ok, headers: res.headers, body: Buffer.from(await res.arrayBuffer()) };
     } catch (err) {
-      if (err instanceof Error && err.name === 'TimeoutError') {
+      // `errored` also holds a 413 raised before the request started, e.g. while the route was authorizing.
+      const streamError = stream?.errored;
+      stream?.destroy();
+      if (streamError instanceof AppError) throw streamError;
+      if (err instanceof Error && (err.name === 'TimeoutError' || (err.cause as Error | undefined)?.name === 'TimeoutError')) {
         throw new AppError(504, 'upstream_timeout', 'The upstream did not respond in time');
       }
       throw new AppError(502, 'upstream_unavailable', 'The upstream is unreachable');
     }
+  }
+
+  /**
+   * An upload over node:http, not fetch: fetch stops waiting for response headers after 300 s, and the upstream
+   * answers only once it has stored the whole file. Redirects are not followed.
+   */
+  function send(url: URL, headers: Record<string, string>, method: string, body: Readable): Promise<UpstreamResponse> {
+    return new Promise((resolve, reject) => {
+      const signal = AbortSignal.timeout(Math.max(opts.timeoutMs, STREAM_TIMEOUT_MS));
+      const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, { method, headers, signal }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('error', reject);
+        res.on('end', () => {
+          const out = new Headers();
+          for (const [key, value] of Object.entries(res.headers)) {
+            for (const v of Array.isArray(value) ? value : value === undefined ? [] : [value]) out.append(key, v);
+          }
+          const status = res.statusCode ?? 502;
+          resolve({ status, ok: status >= 200 && status < 300, headers: out, body: Buffer.concat(chunks) });
+        });
+      });
+      req.on('error', reject);
+      pipeline(body, req, (err) => err && reject(err));
+    });
   }
 
   return {
@@ -193,7 +235,13 @@ export function createUpstream(opts: { url: string; token: string; timeoutMs: nu
       if (!url.pathname.startsWith('/of/')) {
         throw new AppError(400, 'invalid_path', 'The path contains a disallowed segment');
       }
-      return request(url, { method, headers: { ...headers, 'x-of-proxy-account-id': String(accountId) }, body });
+      const keyedSend = method === 'POST' && headers['idempotency-key'] !== undefined && KEYED_SEND.test(path);
+      return request(url, {
+        method,
+        headers: { ...headers, 'x-of-proxy-account-id': String(accountId) },
+        body,
+        timeoutMs: keyedSend ? Math.max(opts.timeoutMs, UPSTREAM_SEND_DEADLINE_MS) + 5_000 : undefined,
+      });
     },
     openapi: () => request(new URL('/docs/json', origin), { headers: { accept: 'application/json' } }),
   };

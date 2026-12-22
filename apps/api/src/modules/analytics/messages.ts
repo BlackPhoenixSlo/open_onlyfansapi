@@ -35,6 +35,7 @@ export const MESSAGE_EXPORT_COLUMNS = [
   'is_reply',
   'is_liked',
   'deleted_at',
+  'queue_id',
 ] as const;
 
 const coverage = and(
@@ -187,6 +188,7 @@ async function messagePage(scope: MessageScope, after: Cursor | null, limit: num
       isOpened: messageFact.isOpened,
       mediaCount: messageFact.mediaCount,
       isMass: messageFact.isMass,
+      queueId: sql<number | null>`case when ${messageFact.direction} = 'outbound' then ${messageFact.queueId} end`.mapWith(Number),
       isAutomated: messageFact.isAutomated,
       automatedReason: messageFact.automatedReason,
       deletedAt: messageFact.deletedAt,

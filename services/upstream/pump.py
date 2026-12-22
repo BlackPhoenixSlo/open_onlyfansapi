@@ -3,8 +3,13 @@
 One process, one event loop: the Supervisor runs one task per account that has a
 session (and a proxy while proxies are required), classifies each OF frame and
 publishes the result to the Hub, which copies it into a bounded queue per
-connected `/ws` socket. Delivery is at-most-once; a socket that falls 1000 frames
-behind, or stalls a send for 10 s, is closed with 1013 and the gateway reconnects.
+connected `/ws` socket. A socket that falls 1000 frames behind, or stalls a send for
+10 s, is closed with 1013 and the gateway reconnects. The Hub keeps the last
+`WS_REPLAY_FRAMES` (1000) events, at most `REPLAY_BYTES` (32 MiB) of them, numbered
+`seq` within this process's `epoch`; a fresh sequenced socket first gets a `cursor`
+frame (the current `epoch`/`seq`), and a socket that resumes with `after`+`epoch`
+gets the ones it missed, preceded by a `gap` frame when they are no longer all kept
+(overflow) or the process restarted.
 """
 from __future__ import annotations
 
@@ -12,7 +17,11 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import secrets
+import threading
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,6 +42,8 @@ RECONCILE_S = 30
 SEND_TIMEOUT_S = 10
 NO_SOCKET_WARN_S = 60
 CLOSE_TRY_AGAIN_LATER = 1013
+REPLAY_FRAMES = 1000
+REPLAY_BYTES = 32 * 1024 * 1024
 
 FrameSource = Callable[[Any], AsyncIterator[dict]]
 ClientFactory = Callable[[str], Any]
@@ -57,26 +68,46 @@ _CLOSE = object()  # queued in place of the backlog when a socket overflows
 
 
 class Hub:
-    def __init__(self, queue_size: int = QUEUE_SIZE, send_timeout: float = SEND_TIMEOUT_S) -> None:
+    def __init__(self, queue_size: int = QUEUE_SIZE, send_timeout: float = SEND_TIMEOUT_S,
+                 ring_size: int | None = None, ring_bytes: int = REPLAY_BYTES) -> None:
         self.queue_size = queue_size
         self.send_timeout = send_timeout
-        self._queues: set[asyncio.Queue] = set()
+        self.ring_size = max(0, ring_size if ring_size is not None else int(
+            os.environ.get("WS_REPLAY_FRAMES") or REPLAY_FRAMES))
+        self.epoch = secrets.token_hex(8)
+        self._seq = 0
+        self.ring_bytes = max(0, ring_bytes)
+        self._ring: deque[tuple[int, dict, int]] = deque()  # (seq, frame, its JSON size)
+        self._ring_size_bytes = 0
+        self._queues: dict[asyncio.Queue, bool] = {}  # queue → sequenced
         self._unsent = 0             # events published while no socket was connected
         self._unsent_logged_at = float("-inf")  # not 0.0: monotonic() can be < 60 s on a fresh host
 
+    def _render(self, seq: int | None, frame: dict, sequenced: bool) -> dict:
+        return {**frame, "seq": seq, "epoch": self.epoch} if sequenced and seq is not None else frame
+
     def publish(self, frame: dict) -> None:
+        seq = None
+        if frame.get("type") != "heartbeat":
+            self._seq = seq = self._seq + 1
+            size = len(json.dumps(frame, separators=(",", ":")))
+            self._ring.append((seq, frame, size))
+            self._ring_size_bytes += size
+            while len(self._ring) > self.ring_size or self._ring_size_bytes > self.ring_bytes:
+                self._ring_size_bytes -= self._ring.popleft()[2]
         if not self._queues and frame.get("type") != "heartbeat":
             self._unsent += 1
             now = time.monotonic()
             if now - self._unsent_logged_at >= NO_SOCKET_WARN_S:
-                log.warning("no /ws consumer: %d event(s) dropped since the last warning", self._unsent)
+                log.warning("no /ws consumer: %d event(s) not sent live since the last warning (kept for resume while the "
+                            "replay ring holds them)", self._unsent)
                 self._unsent, self._unsent_logged_at = 0, now
-        for q in list(self._queues):
+        for q, sequenced in list(self._queues.items()):
             try:
-                q.put_nowait(frame)
+                q.put_nowait(self._render(seq, frame, sequenced))
             except asyncio.QueueFull:
                 # Slow consumer: drop its backlog, close it with 1013.
-                self._queues.discard(q)
+                self._queues.pop(q, None)
                 dropped = q.qsize() + 1
                 while not q.empty():
                     q.get_nowait()
@@ -88,12 +119,49 @@ class Hub:
             await asyncio.sleep(interval)
             self.publish({"type": "heartbeat", "ts": events.iso(datetime.now(UTC))})
 
-    async def serve(self, ws: Any) -> None:
-        """Pump this hub into an accepted socket until either side goes away."""
+    def _backlog(self, after: int, epoch: str) -> list[dict]:
+        """The kept frames after `after` (in `epoch`), behind a `gap` frame when some may be missing: the ring no
+        longer holds them (`overflow`), the cursor is from another process (`restart`) or ahead of this one
+        (`unknown_cursor`). The gap's `seq` is the last missing one, the cursor to keep once the gap is handled."""
+        oldest = self._ring[0][0] if self._ring else self._seq + 1
+        if epoch == self.epoch and after <= self._seq:
+            frames = [self._render(s, f, True) for s, f, _ in self._ring if s > after]
+            if after >= oldest - 1:
+                return frames
+            reason = "overflow"
+        else:
+            frames = [self._render(s, f, True) for s, f, _ in self._ring]
+            reason = "restart" if epoch != self.epoch else "unknown_cursor"
+        log.warning("/ws resume gap (%s): cursor %s in epoch %s, kept frames start at seq %d", reason, after, epoch,
+                    oldest)
+        return [{"type": "gap", "reason": reason, "epoch": self.epoch, "after": after, "seq": oldest - 1}, *frames]
+
+    async def serve(self, ws: Any, *, sequenced: bool = False, after: int | None = None,
+                    epoch: str | None = None) -> None:
+        """Pump this hub into an accepted socket until either side goes away. `sequenced` frames carry `seq` and
+        `epoch`, after a first `cursor` frame (this epoch and its last seq: what to resume from even if the socket
+        drops before any event); `after` with `epoch` (implies sequenced) instead first replays what the socket
+        missed. The backlog is taken and the socket joined in one step, so no frame falls between them."""
         q: asyncio.Queue = asyncio.Queue(self.queue_size)
-        self._queues.add(q)
+        resume = after is not None and epoch is not None
+        if resume:
+            backlog = self._backlog(after, epoch)
+        elif sequenced:
+            backlog = [{"type": "cursor", "epoch": self.epoch, "seq": self._seq}]
+        else:
+            backlog = []
+        self._queues[q] = sequenced or resume
         reader = asyncio.create_task(_until_disconnect(ws))
         try:
+            for item in backlog:
+                send = asyncio.create_task(self._send(ws, item))
+                done, _ = await asyncio.wait({send, reader}, return_when=asyncio.FIRST_COMPLETED)
+                if send not in done:
+                    send.cancel()
+                    return
+                if not send.result():
+                    return
+            backlog = item = None  # sent: evicted frames must not stay pinned while the socket lives
             while True:
                 getter = asyncio.create_task(q.get())
                 done, _ = await asyncio.wait({getter, reader}, return_when=asyncio.FIRST_COMPLETED)
@@ -104,20 +172,25 @@ class Hub:
                 if item is _CLOSE:
                     await self._close_slow(ws)
                     return
-                try:
-                    await asyncio.wait_for(
-                        ws.send_text(json.dumps(item, separators=(",", ":"))), self.send_timeout)
-                except TimeoutError:
-                    log.warning("/ws send stalled %.0fs: closing 1013", self.send_timeout)
-                    await self._close_slow(ws)
+                if not await self._send(ws, item):
                     return
         except Exception:  # the peer went away mid-send
             log.debug("ws send failed", exc_info=True)
         finally:
-            self._queues.discard(q)
+            self._queues.pop(q, None)
             reader.cancel()
             if reader.done() and not reader.cancelled():
                 reader.exception()  # retrieved: a failed read just means the peer is gone
+
+    async def _send(self, ws: Any, item: dict) -> bool:
+        """False once a stalled send closed the socket with 1013."""
+        try:
+            await asyncio.wait_for(ws.send_text(json.dumps(item, separators=(",", ":"))), self.send_timeout)
+        except TimeoutError:
+            log.warning("/ws send stalled %.0fs: closing 1013", self.send_timeout)
+            await self._close_slow(ws)
+            return False
+        return True
 
     async def _close_slow(self, ws: Any) -> None:
         with contextlib.suppress(Exception):
@@ -163,6 +236,9 @@ class Supervisor:
         self._pumps: dict[str, _Pump] = {}
         self._live: set[str] = set()          # pumps that have seen a frame
         self._expired: dict[str, float] = {}  # account -> latest.json mtime that expired
+        self.notification_lock = threading.Lock()
+        self._known: frozenset[str] | None = None  # accounts with a session at the last look; None until the first
+        self._withdrawn: set[str] = set()  # first captures rolled back: never connected, so never disconnected
         self._lock = asyncio.Lock()
 
     def key(self, account_id: str) -> Key | None:
@@ -226,9 +302,42 @@ class Supervisor:
             ids = await asyncio.to_thread(accounts.account_ids)
             for aid in set(self._pumps) - ids:
                 await self._stop(aid)
+            self._announce_removed(await asyncio.to_thread(self._present, ids))
             for aid in sorted(ids):
                 if aid.isdigit():
                     await self._reconcile_one(aid)
+
+    async def baseline(self) -> None:
+        """Record which accounts have a session, so a removal before the first reconcile is still announced."""
+        async with self._lock:
+            ids = await asyncio.to_thread(accounts.account_ids)
+            self._known = await asyncio.to_thread(self._present, ids)
+
+    def _present(self, ids: frozenset[str]) -> frozenset[str]:
+        with self.notification_lock:
+            return _with_session(ids, self._known)
+
+    def withdraw(self, aid: str) -> None:
+        """A first capture of `aid` is being rolled back: its removal is not a disconnect."""
+        self._withdrawn.add(aid)
+
+    def connected(self, aid: str) -> None:
+        """A capture of `aid` was validated: a later removal is a disconnect again."""
+        self._withdrawn.discard(aid)
+
+    def _announce_removed(self, present: frozenset[str]) -> None:
+        """`accounts.disconnected` once for each account whose session the last look saw and storage no longer
+        has. The first look of a process only records what is there, so a restart announces nothing."""
+        known, self._known = self._known, present
+        if known is None:
+            return
+        now = datetime.now(UTC)
+        for aid in sorted(known - present):
+            if aid in self._withdrawn:
+                self._withdrawn.discard(aid)
+            else:
+                self.hub.publish(events.account_disconnected(int(aid), now))
+        self._withdrawn &= present
 
     async def _reconcile_one(self, aid: str) -> None:
         key = self.key(aid)
@@ -295,6 +404,26 @@ class Supervisor:
 def _poller_ended(name: str, aid: str, task: asyncio.Task) -> None:
     if not task.cancelled() and (exc := task.exception()) is not None:
         log.error("%s poller died account=%s: off until the pump restarts", name, aid, exc_info=exc)
+
+
+def _with_session(ids: frozenset[str], known: frozenset[str] | None) -> frozenset[str]:
+    present = set()
+    for aid in ids:
+        if not aid.isdigit():
+            continue
+        directory = accounts.account_dir(aid)
+        try:
+            name = json.loads((directory / "latest.json").read_text())["session"]
+            if not isinstance(name, str) or not name:
+                raise ValueError
+            (directory / name).stat()
+        except FileNotFoundError:
+            continue
+        except (ValueError, KeyError, TypeError, OSError):
+            if not known or aid not in known:
+                continue
+        present.add(aid)
+    return frozenset(present)
 
 
 def _session_mtime(account_id: str) -> float | None:

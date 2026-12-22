@@ -4,7 +4,7 @@ import { HOUR_MS } from '../modules/analytics/config.js';
 import { startEventSource } from '../modules/events/source.js';
 import { deliverDue } from '../modules/webhooks/worker.js';
 import { pollTransactions, refreshDue } from './analytics-refresh.js';
-import { deleteExpired } from './retention.js';
+import { deleteExpired, deleteExpiredSandbox, nullExpiredPayloads } from './retention.js';
 
 /**
  * In-process interval jobs (only when RUN_JOBS=true). Each runs once at start, then on its interval; stopped on close.
@@ -18,6 +18,8 @@ export function registerJobs(app: FastifyInstance) {
     { name: 'retention', everyMs: HOUR_MS, run: () => deleteExpired('request_log', env.LOG_RETENTION_DAYS) },
     { name: 'webhook-retention', everyMs: HOUR_MS, run: () => deleteExpired('webhook_delivery', env.WEBHOOK_RETENTION_DAYS) },
     { name: 'event-retention', everyMs: HOUR_MS, run: () => deleteExpired('event', env.EVENT_RETENTION_DAYS) },
+    { name: 'event-payload-retention', everyMs: HOUR_MS, run: () => nullExpiredPayloads(env.EVENT_PAYLOAD_RETENTION_DAYS) },
+    { name: 'sandbox-retention', everyMs: HOUR_MS, run: deleteExpiredSandbox },
     { name: 'webhooks', everyMs: 1000, run: deliverDue },
     ...(refreshHour === undefined
       ? []

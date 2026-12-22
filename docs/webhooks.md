@@ -52,12 +52,12 @@ it validates. **Status** says whether this gateway sends the event:
 | Type | Status | Sent when | `payload` |
 |---|---|---|---|
 | `messages.received` | emitted | A connected account received a message | The OnlyFans message object, with `fromUser` |
-| `messages.sent` | emitted | A connected account sent a direct message (polled, see below; mass and other queued messages are not sent; a broadcast arrives as `chat_queue.finished`) | The OnlyFans message object, with `toUser` |
+| `messages.sent` | emitted | A connected account sent a direct message (at once for a send through this API, else polled, see below; mass and other queued messages are not sent; a broadcast arrives as `chat_queue.finished`) | The OnlyFans message object, with `toUser` |
 | `messages.ppv.unlocked` | emitted | A fan paid for a message | The transaction, with `amountGross` and `amountNet` |
 | `messages.deleted` | emitted | A message in one of the account's chats was deleted | `{ id }` (the message id, as a string) |
 | `messages.liked` | TBC | A fan liked a message | `{ id }` |
 | `messages.unliked` | TBC | A fan unliked a message | `{ id }` |
-| `chat_queue.updated` | TBC | A mass-message queue made progress | The queue's state (`pending`, `total`, `isDone`, ...) |
+| `chat_queue.updated` | emitted | A broadcast's `sentCount` or `viewedCount` grew past its highest seen (polled, see below) | The same mass-message history entry, as OnlyFans returned it then |
 | `chat_queue.finished` | emitted | A broadcast (mass message) of a connected account finished sending (polled, see below) | OnlyFans's mass-message history entry: id (the queue id), date, text, sentCount, viewedCount, isCanceled, mediaCount, ... |
 | `subscriptions.new` | emitted | A subscriber or trial notification arrived | The subscription toast, with `user_id` when available |
 | `subscriptions.renewed` | emitted | A paid subscription renewed | The renewal transaction |
@@ -71,11 +71,12 @@ it validates. **Status** says whether this gateway sends the event:
 | `transactions.new` | emitted | A new earnings transaction appeared | The transaction, with `type`, `created_at`, `net_amount` and `fanData` |
 | `accounts.connected` | emitted | An account was connected for the first time (`connect.py`) | `{ state, progress, latestAuthAttempt }` |
 | `accounts.reconnected` | emitted | An account that already had a session was connected again | Same as `accounts.connected` |
-| `accounts.disconnected` | never | | |
+| `accounts.disconnected` | emitted | The account was removed (`DELETE /api/accounts/{id}`, or its stored session removed any other way): its session is gone and it stops sending events. Seen by the upstream's account reconcile (at most 30 s later), once per removal. Not sent for an expired session, a pump or upstream restart, a first connect whose validation failed, or an account removed while the upstream was down | `{ state: "disconnected" }` |
 | `accounts.session_expired` | emitted | A connected account's session expired: OF answered 401 (or 400 "Wrong user", or 400 code 101 "otpState" when it wants a 2FA code) to any call for it, and its status stays `session_expired` until you re-connect it. Sent once per session: the upstream announces it once per process, and the same event again after an upstream restart has the same id, so the gateway drops it (see at-most-once below: one announced while the gateway is not subscribed is lost until an upstream restart announces it again) | Same as `accounts.connected` |
-| `accounts.authentication_failed` | never | | |
-| `accounts.otp_code_required` | never | An account whose session needs a 2FA code (OF's 400 "otpState") is reported as `accounts.session_expired` instead | |
+| `accounts.authentication_failed` | never | Not sent: a failed login has no account yet (OnlyFans only says which account signed in once a login succeeds), so nothing proves which account a failure belongs to. A login's outcome stays on its job (`GET /api/accounts/login/browser/{jobId}`) | |
+| `accounts.otp_code_required` | never | Not sent for a login, for the same reason as `accounts.authentication_failed`; the job reports the 2FA prompt. An account whose session needs a 2FA code (OF's 400 "otpState") is reported as `accounts.session_expired` | |
 | `accounts.face_otp_required` | never | | |
+| `media_uploads.processing` | emitted | The body was received in full and storing started; its `upload_id` (`payload.id`) is readable at `GET /v1/{account}/media/uploads/{upload_id}/status` | `{ id, size, content_type }` |
 | `media_uploads.completed` | emitted | Upload accepted or matched an existing file. Transcoding can still be in progress. | |
 | `media_uploads.failed` | emitted | Storage or conversion failed after input validation. | |
 | `webhook.test` | emitted | You call the test route. It ignores the endpoint's `events` filter | `{ message }` |
@@ -112,12 +113,17 @@ a disconnect or an expired session.
   unverified.
 - `posts.expired`: in the same capture OnlyFans sent `post_expire` for posts of other creators in the account's
   feed, at about 480 a day, so the event and its `/v1/stats` count are not limited to the account's own posts.
-- `messages.sent`: OnlyFans's socket never delivers an account's own messages, so the upstream polls each account for
-  them every `SENT_POLL_INTERVAL_S` seconds (120 by default, 10 to 86400; `0` turns the event off). An event arrives
+- `messages.sent`: a successful `POST /v1/{account}/chats/{chat_id}/messages` publishes the event immediately
+  when the reply contains a positive integer message ID and a valid creation time. The gateway fills missing
+  `fromUser` and `toUser` objects with the sender and recipient IDs. Conflicting identities or incomplete replies
+  defer to the poller. With `SENT_POLL_INTERVAL_S=0`, an incomplete reply such as an ID alone produces no event.
+  The gateway drops a later poll event with the same ID. A replayed key, an error, an uncertain send or a later
+  reconciliation does not trigger an immediate event. OnlyFans's socket never delivers an account's
+  own messages, so the upstream polls each account for them every `SENT_POLL_INTERVAL_S` seconds (120 by default, 10 to 86400; `0` disables polling only). An event arrives
   within one poll interval of the send unless the chats that changed in that interval hold more than 8 pages of about
   10 messages (a busy chat can take 2 or 3); then the rest follow on later polls in order. Direct messages only: mass
   messages and other queued sends (`isFromQueue` true) are not sent; a broadcast arrives as one `chat_queue.finished`;
-  its per-fan copies only through the analytics backfill. The payload is the OnlyFans message object with `toUser`,
+  its per-fan copies only through the analytics backfill. The polled payload is the OnlyFans message object with `toUser`,
   the chat's fan as `{ id, _view }`. Sends are missed while the upstream is down, in read chats while the account has
   more than about 50 unread chats (keep the inbox answered), past about 30 messages in one chat between two polls,
   and, when more than 200 changed chats wait for a later poll, in the chats that have waited longest (among chats
@@ -125,17 +131,34 @@ a disconnect or an expired session.
   account (about 390 an hour at the 120 s default).
 - `chat_queue.finished`: OnlyFans's socket says nothing about mass messages, so the upstream reads each account's
   mass-message history (its broadcasts of the last 24 hours) every `MASS_POLL_INTERVAL_S` seconds (120 by default,
-  10 to 86400; `0` turns the event off), one OnlyFans request per poll. OnlyFans lists a broadcast there once its
+  10 to 86400; `0` disables polling only), one OnlyFans request per poll. OnlyFans lists a broadcast there once its
   last copy has gone out, with its final number of recipients (`sentCount`). A broadcast is sent once, the first
   time a poll lists it with `sentCount` above 0: within one poll interval of the send (2 minutes at the default).
   The payload is the history entry as OnlyFans returned it then (`id` is the queue id, the `queueId` of each copy;
-  no `pending`, `total` or `isDone`); `ts` is its `date`. Nothing is sent when it changes later (views, a cancel or
-  an unsend). A queued send to a single fan is sent too, though the analytics count a one-recipient queue as a
-  direct message, not a mass message. Missed: broadcasts that reached nobody; broadcasts that finished more than two
+  no `pending`, `total` or `isDone`); `ts` is its `date`. It is not sent again when the entry changes later (views,
+  a cancel or an unsend); growing counts arrive as `chat_queue.updated`. A queued send to a single fan is sent too,
+  though the analytics count a one-recipient queue as a direct message, not a mass message. Missed: broadcasts that reached nobody; broadcasts that finished more than two
   poll intervals before the upstream started or the account's connection was last restarted (a re-connect, a proxy
   change, a crash); broadcasts OnlyFans could not be read for during the whole 24 hours after them; and, past 50
-  broadcasts in 24 hours, the ones OnlyFans leaves off its page. `chat_queue.updated` is not sent: a broadcast
-  reaches its fans in under a minute, faster than a poll can see progress.
+  broadcasts in 24 hours, the ones OnlyFans leaves off its page.
+- `chat_queue.updated`: each poll that lists a broadcast with a `sentCount` or `viewedCount` above the highest the
+  upstream has seen for it sends one `chat_queue.updated`, at most one per broadcast per poll.
+  Each poll uses the first row with a positive sent count, falling back to the first row with a readable count.
+  The baseline is the entry sent as
+  `chat_queue.finished`, or, for a broadcast older than the poller's floor, one read silently (no
+  `chat_queue.finished`, no event). The payload is the history entry as OnlyFans returned it on that poll, so its
+  `sentCount` and `viewedCount` are that entry's (one can be below an earlier event's when the other grew); `ts`
+  (in [`GET /v1/events`](realtime.md#replay-get-v1events) and on a resumed socket; a webhook body has no `ts`) is the
+  poll time. The gateway deduplicates ledger rows by account, broadcast and observed count pair. Webhook retries
+  and manual redelivery can still deliver the same event again.
+  Each counter has its own baseline. Only nonnegative JSON integers count. A missing or invalid value cannot
+  trigger progress or erase the other counter's history. A cancel or unsend alone sends nothing, though growth
+  on a canceled broadcast is still reported. Polls cover the last 24 hours. After a restart of the upstream or the account's connection, the counts then listed are the new
+  baseline, so growth while it was down is not sent. The counts are OnlyFans's own totals for the broadcast: they
+  say nothing about which fans got a copy, and they are not proof that a copy was delivered or read. No event names
+  recipients: the observed per-fan copies are the stored outbound messages carrying the broadcast's id as `queueId`
+  (`GET /v1/stats/messages`, [analytics](analytics.md#stored-messages-and-export)), within the key's own accounts; a
+  fan with no stored copy is unknown, not undelivered.
 - **Presence and like events** — `users.typing`, `users.online`, `users.offline`, `messages.liked`,
   `messages.unliked` and `posts.liked` remain TBC. The [subscriber-side observations](spec/plan-v6-ws-events.md)
   provide no verified payloads for these mappings. A frame such as `{"typing":{"id":200002}}` passes through
@@ -149,18 +172,31 @@ a disconnect or an expired session.
 
 An event goes only to the workspace that owns its account (the one that connected or claimed it), and only once
 that workspace is linked (`link-team`); an account no workspace owns sends nothing. `messages.received` and
-`messages.sent` carry the fan's message text and profile, `chat_queue.finished` carries the broadcast's text and
+`messages.sent` carry the fan's message text and profile, `chat_queue.finished` and `chat_queue.updated` carry the broadcast's text and
 media, and `upstream.*` events carry the upstream's raw payload, which reaches every endpoint of that workspace whose
 `events` filter is empty. So anyone with an endpoint in the owning workspace receives that text. The gateway's own event ledger (used for
-`/v1/stats`) stores no payloads.
+`/v1/stats` and [`GET /v1/events`](realtime.md#replay-get-v1events)) keeps the payload of an owned account's
+catalogued event for `EVENT_PAYLOAD_RETENTION_DAYS` days (default 7) after it arrives, readable by the owning workspace's keys.
 
-Delivery from the upstream is **at-most-once**: there is no replay. Events are not sent when they happen while the
-gateway is down or reconnecting to the upstream, or while the gateway is more than 1000 events behind, or when the
-ledger insert fails; resync from the REST API when you need a complete view. A catalogued event (not `upstream.*`)
-the upstream sends twice with the same id is queued once.
+Delivery from the upstream is **at-most-once**, with a short replay: the upstream keeps its last `WS_REPLAY_FRAMES`
+(default 1000, at most 32 MiB) events in memory, numbered within its process. When the gateway's upstream socket
+drops, it reconnects and gets the events after the last one it stored, in order (also when the socket dropped
+before any event); when its ingest queue is full (1000 events waiting), it closes the socket and does the same once
+the queue has drained. A failed ledger insert is retried in order (after
+1 s, 5 s and 15 s) before the next event. Events are still lost when the upstream restarts or no longer holds them
+(more than `WS_REPLAY_FRAMES` happened meanwhile), while the gateway itself is down (it does not resume across its
+own restart), or when the ledger insert still fails after its retries. After a gateway restart, the first cursor
+sets a new starting point. The gateway cannot detect events missed while it was down. It logs detected gaps as
+`upstream event gap: events may be missing` (with `reason` `overflow`, `restart`, `unknown_cursor`, `hole`,
+`no_cursor` (the socket dropped before the upstream told it where it was) or `ingest_failed`) and counts it in `GET /healthz` on the process with `RUN_JOBS=true`:
+`{"ok":true,"upstreamEvents":{"connected":true,"gaps":1,"lastGap":{"reason":"overflow","at":"…"}}}` (no account
+or event data; `ok` stays true). Webhooks and `GET /v1/events` do not mark it. Resync from the REST API when you
+need a complete view. A catalogued event (not `upstream.*`) the upstream sends twice with the same id is queued
+once; one without an id is deduplicated by its upstream position (`upstream:<epoch>:<seq>` as its ledger key).
 
 Run one API process with `RUN_JOBS=true`: each such process opens its own upstream socket, and events the ledger
-cannot deduplicate (`upstream.*`, or sent without an id) are then queued once per process.
+cannot deduplicate (`upstream.*`, or sent without an id by an upstream older than event resume) are then queued once
+per process.
 
 ## The request
 

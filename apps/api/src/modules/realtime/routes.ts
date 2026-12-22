@@ -9,7 +9,10 @@ import { assertAccountAllowed } from '../accounts/ownership.js';
 import { toRow } from '../logs/capture.js';
 import { MAX_SOCKETS_PER_KEY, startHub } from './hub.js';
 
-const querystring = z.object({ accountId: z.coerce.number().int().positive().max(2_147_483_647).optional() });
+const querystring = z.object({
+  accountId: z.coerce.number().int().positive().max(2_147_483_647).optional(),
+  lastEventId: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+});
 type Query = z.infer<typeof querystring>;
 
 /**
@@ -57,7 +60,12 @@ export default async function realtimeRoutes(app: FastifyInstance) {
         durationMs,
         createdAt: new Date(Date.now() - durationMs),
       });
-      hub.add(socket, { keyId, teamId: actor.teamId, allowed: actor.accountIds, accountId }, { ...row, statusCode: 101, accountId });
+      hub.add(
+        socket,
+        { keyId, teamId: actor.teamId, allowed: actor.accountIds, accountId },
+        { ...row, statusCode: 101, accountId },
+        request.query.lastEventId,
+      );
     },
   );
 }

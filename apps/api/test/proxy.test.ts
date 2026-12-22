@@ -1,9 +1,15 @@
+import { Agent, createServer as createHttpServer, request } from 'node:http';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { Readable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { pool } from '../src/db/index.js';
+import { env, parseTrustProxy } from '../src/env.js';
+import { UPSTREAM_SEND_DEADLINE_MS } from '../src/lib/upstream.js';
 import { isPassthrough } from '../src/modules/proxy/feature-gate.js';
-import { resolveUpstream } from '../src/modules/proxy/routes.js';
+import { overflowDrain, resolveUpstream } from '../src/modules/proxy/routes.js';
 import { startFakeUpstream } from './fake-upstream.js';
 import { bearer, createKey, dashboard, linkTeam, ownAccounts, resetDb, signUp, waitForLogs } from './helpers.js';
 
@@ -19,12 +25,14 @@ let readKey: string;
 let limitedKey: string;
 let cookie: string;
 let userId: string;
+let teamId: string;
 
 beforeAll(async () => {
   await resetDb();
   const user = await signUp(app, 'proxy@example.test');
   cookie = user.cookie;
   userId = user.userId;
+  teamId = user.teamId;
   await linkTeam(user.teamId);
   await ownAccounts(user.teamId, 12, 13, 1001);
   writeKey = (await createKey(app, cookie, { scope: 'write' })).secret;
@@ -104,6 +112,32 @@ describe('proxy', () => {
       query: 'draft=1',
       statusCode: 200,
     });
+  });
+
+  it.each(['/v1/12/chats/1/messages', '/v1/12/mass-messaging'])(
+    'forwards Idempotency-Key on %s with the workspace as its scope; a client scope header never passes',
+    async (url) => {
+      const res = await app.inject({
+        method: 'POST',
+        url,
+        headers: { ...bearer(writeKey), 'content-type': 'application/json', 'idempotency-key': 'retry-1', 'x-of-idempotency-scope': 'spoof' },
+        payload: '{"text":"hi"}',
+      });
+      expect(res.statusCode).toBe(200);
+      expect(last().headers['idempotency-key']).toBe('retry-1');
+      expect(last().headers['x-of-idempotency-scope']).toBe(`team:${teamId}`);
+    },
+  );
+
+  it('sends no idempotency headers upstream without a key', async () => {
+    await app.inject({
+      method: 'POST',
+      url: '/v1/12/chats/1/messages',
+      headers: { ...bearer(writeKey), 'content-type': 'application/json', 'x-of-idempotency-scope': 'spoof' },
+      payload: '{"text":"hi"}',
+    });
+    expect(last().headers['idempotency-key']).toBeUndefined();
+    expect(last().headers['x-of-idempotency-scope']).toBeUndefined();
   });
 
   it('read key cannot write', async () => {
@@ -310,7 +344,240 @@ it('forwards raw voice bytes only for uploads and respects write and account sco
   expect((await upload(limitedKey, '/v1/13/media/upload')).statusCode).toBe(403);
   expect((await upload(writeKey, '/v1/12/chats')).statusCode).toBe(415);
   expect((await upload(writeKey)).statusCode).toBe(200);
-  expect(last().body === payload.toString('base64')).toBe(true);
+  expect(last().body).toBe(digest(payload));
+});
+
+const digest = (data: Buffer) => `sha256:${createHash('sha256').update(data).digest('hex')}:${data.length}`;
+const MIB = 1024 * 1024;
+
+/** `total` bytes in 1 MiB chunks, generated as read, through a real socket: nothing holds the whole body. */
+async function streamUpload(base: string, key: string, total: number, url = '/v1/12/media/upload', beforeLast?: () => Promise<void>) {
+  async function* body() {
+    for (let sent = 0; sent < total; sent += MIB) {
+      if (beforeLast && sent + MIB >= total) await beforeLast();
+      yield Buffer.alloc(Math.min(MIB, total - sent), sent / MIB);
+    }
+  }
+  return fetch(base + url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'video/mp4' },
+    body: Readable.from(body()) as unknown as RequestInit["body"],
+    duplex: 'half',
+  } as RequestInit);
+}
+
+describe('large uploads', () => {
+  let base: string;
+  beforeAll(async () => {
+    base = await app.listen({ port: 0, host: '127.0.0.1' });
+  });
+
+  it('keeps the socket usable after a denied large upload without forwarding it', async () => {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const before = upstream.requests.length;
+    const upload = (bytes: number) => new Promise<number | undefined>((resolve, reject) => {
+      const req = request(base + '/v1/12/media/upload', {
+        agent, method: 'POST', headers: { ...bearer(readKey), 'content-type': 'video/mp4', 'content-length': bytes },
+      }, (res) => {
+        const port = req.socket?.localPort;
+        res.on('end', () => res.statusCode === 403 ? resolve(port) : reject(new Error('expected 403')));
+        res.resume();
+      });
+      req.on('error', reject);
+      req.setTimeout(2000, () => req.destroy(new Error('stalled upload')));
+      req.end(Buffer.alloc(bytes));
+    });
+    try {
+      const port = await upload(4 * MIB);
+      expect(port).toBeDefined();
+      expect(await upload(1)).toBe(port);
+      expect(upstream.requests).toHaveLength(before);
+    } finally {
+      agent.destroy();
+    }
+  });
+
+  it('streams a 30 MiB upload to the upstream byte for byte', async () => {
+    upstream.state.uploadBytes = 0;
+    // A gateway that buffered the whole body would send nothing upstream before the client's last chunk.
+    const upstreamStarted = async () => {
+      for (let i = 0; i < 500 && upstream.state.uploadBytes === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      if (upstream.state.uploadBytes === 0) throw new Error('upstream saw no bytes before the last chunk');
+    };
+    const res = await streamUpload(base, writeKey, 30 * MIB, undefined, upstreamStarted);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { data: { upload_id: string } }).data.upload_id).toBe('u-1');
+    const whole = Buffer.concat(Array.from({ length: 30 }, (_, i) => Buffer.alloc(MIB, i)));
+    expect(last().body).toBe(digest(whole));
+    expect(last().headers['content-type']).toBe('video/mp4');
+  });
+
+  it('refuses a body past MEDIA_UPLOAD_MAX_BYTES, declared or streamed, without logging bytes', async () => {
+    const before = env.MEDIA_UPLOAD_MAX_BYTES;
+    env.MEDIA_UPLOAD_MAX_BYTES = 2 * MIB;
+    try {
+      const count = upstream.requests.length;
+      const declared = await app.inject({ method: 'POST', url: '/v1/12/media/upload',
+        headers: { ...bearer(writeKey), 'content-type': 'image/png' }, payload: Buffer.alloc(3 * MIB) });
+      expect(declared.statusCode).toBe(413);
+      expect(declared.json().error.code).toBe('media_too_large');
+      const streamed = await streamUpload(base, writeKey, 3 * MIB);
+      expect(streamed.status).toBe(413);
+      // Past the limit while the route is still authorizing, before the body is handed to the upstream.
+      env.MEDIA_UPLOAD_MAX_BYTES = 1024;
+      const early = await streamUpload(base, writeKey, 64 * 1024);
+      expect(early.status).toBe(413);
+      expect(((await early.json()) as { error: { code: string } }).error.code).toBe('media_too_large');
+      expect(upstream.requests.length - count).toBeLessThanOrEqual(1);
+      await waitForLogs([declared.headers['x-request-id'] as string]);
+      const { rows } = await pool.query('SELECT req_body FROM request_log WHERE id = $1', [declared.headers['x-request-id']]);
+      expect(rows[0].req_body).toBeNull();
+    } finally {
+      env.MEDIA_UPLOAD_MAX_BYTES = before;
+    }
+  });
+
+  it('answers 413 to a streamed overflow behind a trusted proxy', async () => {
+    const before = { trust: env.TRUST_PROXY, max: env.MEDIA_UPLOAD_MAX_BYTES };
+    env.TRUST_PROXY = parseTrustProxy('1');
+    const proxied = await buildApp({ logger: false, upstreamUrl: upstream.url });
+    env.TRUST_PROXY = before.trust;
+    try {
+      const url = await proxied.listen({ port: 0, host: '127.0.0.1' });
+      env.MEDIA_UPLOAD_MAX_BYTES = 2 * MIB;
+      const res = await fetch(url + '/v1/12/media/upload', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${writeKey}`, 'content-type': 'video/mp4', 'x-forwarded-for': '192.0.2.1' },
+        body: Readable.from((function* () { for (let i = 0; i < 4; i++) yield Buffer.alloc(MIB); })()) as unknown as RequestInit['body'],
+        duplex: 'half',
+      } as RequestInit);
+      expect(res.status).toBe(413);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe('media_too_large');
+    } finally {
+      env.MEDIA_UPLOAD_MAX_BYTES = before.max;
+      await proxied.close();
+    }
+  });
+
+  it('answers 413 to a slow sender that keeps going past the limit', async () => {
+    const before = { max: env.MEDIA_UPLOAD_MAX_BYTES, drain: overflowDrain.ms };
+    env.MEDIA_UPLOAD_MAX_BYTES = MIB;
+    overflowDrain.ms = 300;
+    let trickle: NodeJS.Timeout | undefined;
+    try {
+      const answer = await new Promise<{ status?: number; body: string }>((resolve, reject) => {
+        const req = request(base + '/v1/12/media/upload', {
+          method: 'POST', headers: { ...bearer(writeKey), 'content-type': 'video/mp4', 'transfer-encoding': 'chunked' },
+        }, (res) => {
+          let body = '';
+          res.on('data', (c: Buffer) => (body += c));
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+          res.on('error', () => resolve({ status: res.statusCode, body }));
+        });
+        req.on('error', reject);
+        req.write(Buffer.alloc(2 * MIB));
+        trickle = setInterval(() => req.write(Buffer.alloc(1024)), 50);
+        setTimeout(() => reject(new Error('no answer')), 5000).unref();
+      });
+      expect(answer.status).toBe(413);
+      expect(JSON.parse(answer.body).error.code).toBe('media_too_large');
+    } finally {
+      clearInterval(trickle);
+      env.MEDIA_UPLOAD_MAX_BYTES = before.max;
+      overflowDrain.ms = before.drain;
+    }
+  });
+
+  it('waits for a slow upstream store past fetch\'s default 300 s headers timeout', async () => {
+    // Node's fetch stops waiting for response headers after its dispatcher's headersTimeout (300 s by default);
+    // storing a 1 GiB upload upstream can take longer. Shrink that default to 200 ms (undici fires it within ~1 s) and store for 2 s.
+    const key = Symbol.for('undici.globalDispatcher.1');
+    const globals = globalThis as unknown as Record<symbol, { constructor: new (o: object) => unknown }>;
+    const original = globals[key]!;
+    const Agent = original.constructor;
+    globals[key] = new Agent({ headersTimeout: 200 }) as never;
+    upstream.state.uploadDelayMs = 2000;
+    try {
+      const res = await fetch(base + '/v1/12/media/upload', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${writeKey}`, 'content-type': 'video/mp4' },
+        body: Readable.from([Buffer.alloc(MIB, 7)]) as unknown as RequestInit['body'],
+        duplex: 'half',
+        dispatcher: new Agent({ headersTimeout: 0 }),
+      } as RequestInit);
+      expect(res.status).toBe(200);
+      expect(last().body).toBe(digest(Buffer.alloc(MIB, 7)));
+    } finally {
+      globals[key] = original;
+      upstream.state.uploadDelayMs = 0;
+    }
+  });
+
+  it('answers a failed upstream upload safely and keeps no request body', async () => {
+    upstream.state.uploadFails = true;
+    try {
+      const res = await app.inject({ method: 'POST', url: '/v1/12/media/upload',
+        headers: { ...bearer(writeKey), 'content-type': 'audio/wav' }, payload: Buffer.from('RIFF-secret-bytes') });
+      expect(res.statusCode).toBe(502);
+      expect(res.body).not.toContain('RIFF');
+      await waitForLogs([res.headers['x-request-id'] as string]);
+      const { rows } = await pool.query('SELECT req_body FROM request_log WHERE id = $1', [res.headers['x-request-id']]);
+      expect(String(rows[0].req_body ?? '')).not.toContain('RIFF');
+    } finally {
+      upstream.state.uploadFails = false;
+    }
+  });
+
+  it('forwards upload status on the owning account only', async () => {
+    const res = await app.inject({ method: 'GET', url: '/v1/12/media/uploads/u-1/status', headers: bearer(readKey) });
+    expect(res.statusCode).toBe(200);
+    expect(last().url).toBe('/of/media/uploads/u-1/status');
+    expect(last().headers['x-of-proxy-account-id']).toBe('12');
+    expect((await app.inject({ method: 'GET', url: '/v1/13/media/uploads/u-1/status', headers: bearer(limitedKey) })).statusCode).toBe(403);
+  });
+});
+
+describe('keyed chat send budget', () => {
+  // The upstream reads the chat before a keyed send, then sends: a send that times out answers 202 only after
+  // both platform calls, past one request's UPSTREAM_TIMEOUT_MS (2 s here).
+  const delayMs = Number(env.UPSTREAM_TIMEOUT_MS) * 1.5;
+  let stub: ReturnType<typeof createHttpServer>;
+  let slow: Awaited<ReturnType<typeof buildApp>>;
+  beforeAll(async () => {
+    stub = createHttpServer((req, res) => {
+      setTimeout(() => {
+        res.writeHead(202, { 'content-type': 'application/json' }).end('{"status":"uncertain"}');
+      }, req.url === '/of/chats/1/messages' && req.method === 'POST' ? delayMs : 0);
+    });
+    await new Promise<void>((resolve) => stub.listen(0, '127.0.0.1', resolve));
+    slow = await buildApp({ logger: false, upstreamUrl: `http://127.0.0.1:${(stub.address() as { port: number }).port}` });
+  });
+  afterAll(async () => {
+    await slow.close();
+    await new Promise((resolve) => stub.close(resolve));
+  });
+
+  const send = (headers: Record<string, string>) => slow.inject({
+    method: 'POST', url: '/v1/12/chats/1/messages', payload: '{"text":"hi"}',
+    headers: { ...bearer(writeKey), 'content-type': 'application/json', ...headers },
+  });
+
+  it('waits for a keyed send past one request timeout, so a timed-out send answers 202 uncertain', async () => {
+    const res = await send({ 'idempotency-key': 'budget-1' });
+    expect(res.statusCode).toBe(202);
+    expect(res.json().data).toEqual({ status: 'uncertain' });
+  });
+
+  it('waits past the upstream deadline that bounds every keyed send', () => {
+    const py = readFileSync(new URL('../../../services/upstream/idempotency.py', import.meta.url), 'utf8');
+    expect(Number(/^SEND_DEADLINE_S = (\d+)$/m.exec(py)?.[1]) * 1000).toBe(UPSTREAM_SEND_DEADLINE_MS);
+  });
+
+  it('keeps one request timeout for a send without a key', async () => {
+    const res = await send({});
+    expect(res.statusCode).toBe(504);
+    expect(res.json().error.code).toBe('upstream_timeout');
+  });
 });
 
 it('forwards range requests and raw media without JSON wrapping', async () => {

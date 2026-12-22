@@ -52,7 +52,7 @@ Health checks:
 | Postgres | `docker compose ps postgres` | `healthy` (`pg_isready` healthcheck) |
 | Migrations | `docker compose exec -T postgres psql -U gateway -d gateway -c 'select count(*) from drizzle.__drizzle_migrations'` | 12 rows (live-checks-v2) |
 | Upstream | `curl -fsS http://127.0.0.1:3001/healthz` | 200, the same probe as the image HEALTHCHECK |
-| API | `curl -fsS http://localhost:4000/healthz` | `{"ok":true}` |
+| API | `curl -fsS http://localhost:4000/healthz` | `{"ok":true}` (plus `upstreamEvents` when it runs the upstream event source) |
 | Merged spec | `curl -sI http://localhost:4000/openapi.json` | 200 with no `x-upstream-spec: unavailable` header |
 | Dashboard | Open the URL Vite prints | Login page. Writes fail with a CSRF error if `APP_URL` is not this origin (check) |
 

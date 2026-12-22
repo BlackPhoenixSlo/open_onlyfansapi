@@ -155,6 +155,36 @@ curl -H "Authorization: Bearer $API_KEY" http://localhost:4000/v1/$ACCOUNT_ID/me
 Anything under `/v1/{account}/` is forwarded to the upstream's account API for that account. The upstream's
 response, including errors, comes back unchanged.
 
+### Sandbox keys
+
+A sandbox key answers from synthetic data inside the gateway and never reaches the upstream or OnlyFans, so you
+can build against the API without a connected account. The dashboard form does not offer it yet; create one
+from a signed-in dashboard session. Send `POST /api/keys` from the trusted dashboard origin with
+`x-dashboard: 1`, `Content-Type: application/json`, the session cookie and `{"name":"dev","scope":"write","sandbox":true}`. A key is
+sandbox or live for good: an edit cannot change it.
+
+- Accounts `900000001` and `900000002`, each with fans `910000001` and `910000002`. An allowlist may name only
+  these; any other account answers 403 `account_not_allowed`.
+- `GET /v1/whoami`, and under `/v1/{account}/`: `GET /me`, `GET /chats`, `GET /chats/{fan}/messages` and
+  `POST /chats/{fan}/messages` with `text` (up to 4,096 UTF-8 bytes) and optional `price` (0 or more) and `lockedText`. Answers carry the
+  usual `{"data":…,"_meta":{}}` wrapper.
+- A send answers a synthetic message at once; its `id` is also its event's `seq`. `Idempotency-Key` works as on live
+  keys, per account: the same key and body replay the first message for 24 hours, another body (or another fan) is
+  409 `idempotency_conflict`. Retries are stored in the gateway's database, so they hold across restarts and
+  instances. A concurrent retry during the original send returns 409 `idempotency_in_progress`.
+- A workspace may send 1,000 sandbox messages per 24 hours; the next is 429 `sandbox_capacity` until the oldest is
+  24 hours old. Replays and conflicts are answered before the limit, so a retry of a stored send never gets 429.
+- Each send adds a `messages.sent` event that only your workspace's sandbox keys read, through `GET /v1/events`, with
+  the same cursor rules as live replay (`next`, `gap`, allowed accounts, the `accountId` filter). Nothing goes to the
+  event ledger, webhooks, `/v1/ws` or live keys.
+- Everything else, including media, mass messages, the passthrough, `/v1/accounts`, `/v1/stats`, `/v1/webhooks`
+  and `/v1/ws`, answers 403 `sandbox_unsupported`.
+- Sandbox messages, their keys and their events are kept 24 hours, then deleted (hourly, and on your next send).
+  Request logs omit sandbox request and response bodies. Chat history lists the retained messages, newest first, and ignores pagination. A cursor whose send has expired or
+  been deleted answers `gap: true`, as does an expired send after your cursor (also `after=0`) until it is deleted;
+  `after=0` after the cleanup starts at the oldest retained send with `gap: false`,
+  since deleted sends leave no trace.
+
 ## 7. Explore the API
 
 - **Playground** (`/playground` in the dashboard): pick an operation (grouped by tag, with search) and an
@@ -176,7 +206,7 @@ response, including errors, comes back unchanged.
 - **Usage** charts requests and errors per day and breaks them down by key, account or endpoint.
 
 Bodies are stored only for failed requests (status 400 and up) by default. Set `LOG_BODIES` to `all` or
-`none` to change that. Logs are kept for `LOG_RETENTION_DAYS` days (14 by default).
+`none` to change that. `GET /v1/events` bodies (event payloads) are never stored. Logs are kept for `LOG_RETENTION_DAYS` days (14 by default).
 
 ## Production
 

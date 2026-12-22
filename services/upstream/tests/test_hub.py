@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import json
+import weakref
 
 from pump import CLOSE_TRY_AGAIN_LATER, Hub
 
@@ -121,5 +123,264 @@ def test_heartbeat():
         await task
         assert len(sock.sent) >= 2
         assert all(set(f) == {"type", "ts"} and f["type"] == "heartbeat" for f in sock.sent)
+
+    asyncio.run(main())
+
+
+async def _served(hub, sock, **resume):
+    task = asyncio.create_task(hub.serve(sock, **resume))
+    await asyncio.sleep(0.01)
+    return task
+
+
+def _events(sock):
+    return [f for f in sock.sent if f.get("type") != "heartbeat"]
+
+
+def test_plain_socket_gets_unsequenced_frames():
+    async def main():
+        hub = Hub()
+        plain = FakeSocket()
+        task = await _served(hub, plain)
+        hub.publish({"type": "messages.received", "n": 1})
+        await asyncio.sleep(0.01)
+        assert plain.sent == [{"type": "messages.received", "n": 1}]
+        plain.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_sequenced_frames_carry_epoch_and_seq_heartbeats_do_not():
+    async def main():
+        hub = Hub()
+        sock = FakeSocket()
+        task = await _served(hub, sock, sequenced=True)
+        hub.publish({"type": "a"})
+        hub.publish({"type": "heartbeat", "ts": "t"})
+        hub.publish({"type": "b"})
+        await asyncio.sleep(0.01)
+        assert sock.sent == [{"type": "cursor", "epoch": hub.epoch, "seq": 0},
+                             {"type": "a", "seq": 1, "epoch": hub.epoch}, {"type": "heartbeat", "ts": "t"},
+                             {"type": "b", "seq": 2, "epoch": hub.epoch}]
+        sock.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_resume_replays_frames_missed_while_disconnected_then_goes_live():
+    async def main():
+        hub = Hub()
+        first = FakeSocket()
+        task = await _served(hub, first, sequenced=True)
+        hub.publish({"n": 1})
+        await asyncio.sleep(0.01)
+        assert first.sent[0] == {"type": "cursor", "epoch": hub.epoch, "seq": 0}
+        first.disconnect.set()
+        await task
+        hub.publish({"n": 2})  # nobody connected
+        hub.publish({"n": 3})
+        again = FakeSocket()
+        task = await _served(hub, again, after=1, epoch=hub.epoch)
+        hub.publish({"n": 4})
+        await asyncio.sleep(0.01)
+        assert [(f["n"], f["seq"]) for f in again.sent] == [(2, 2), (3, 3), (4, 4)]
+        again.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_resume_at_the_head_replays_nothing_and_sends_no_gap():
+    async def main():
+        hub = Hub()
+        hub.publish({"n": 1})
+        sock = FakeSocket()
+        task = await _served(hub, sock, after=1, epoch=hub.epoch)
+        assert sock.sent == []
+        sock.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_ring_overflow_sends_a_gap_before_what_is_left(caplog):
+    async def main():
+        hub = Hub(ring_size=3)
+        for n in range(1, 6):
+            hub.publish({"n": n})
+        sock = FakeSocket()
+        task = await _served(hub, sock, after=1, epoch=hub.epoch)
+        assert sock.sent[0] == {"type": "gap", "reason": "overflow", "epoch": hub.epoch, "after": 1, "seq": 2}
+        assert [f["seq"] for f in sock.sent[1:]] == [3, 4, 5]
+        sock.disconnect.set()
+        await task
+
+    with caplog.at_level("WARNING", logger="upstream.pump"):
+        asyncio.run(main())
+    assert any("gap" in r.getMessage() for r in caplog.records)
+
+
+def test_other_epoch_is_a_restart_gap_then_everything_since_start():
+    async def main():
+        hub = Hub()
+        hub.publish({"n": 1})
+        hub.publish({"n": 2})
+        sock = FakeSocket()
+        task = await _served(hub, sock, after=7, epoch="an-older-process")
+        assert sock.sent[0] == {"type": "gap", "reason": "restart", "epoch": hub.epoch, "after": 7, "seq": 0}
+        assert [f["n"] for f in sock.sent[1:]] == [1, 2]
+        sock.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_restart_after_overflow_gaps_up_to_the_oldest_kept_frame():
+    async def main():
+        hub = Hub(ring_size=2)
+        for n in range(1, 5):
+            hub.publish({"n": n})
+        sock = FakeSocket()
+        task = await _served(hub, sock, after=9, epoch="old")
+        assert sock.sent[0] == {"type": "gap", "reason": "restart", "epoch": hub.epoch, "after": 9, "seq": 2}
+        assert [f["seq"] for f in sock.sent[1:]] == [3, 4]
+        sock.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_cursor_ahead_of_this_epoch_is_a_gap_not_a_silent_skip():
+    async def main():
+        hub = Hub()
+        hub.publish({"n": 1})
+        sock = FakeSocket()
+        task = await _served(hub, sock, after=5, epoch=hub.epoch)
+        assert sock.sent == [{"type": "gap", "reason": "unknown_cursor", "epoch": hub.epoch, "after": 5, "seq": 0},
+                             {"n": 1, "seq": 1, "epoch": hub.epoch}]
+        sock.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_replay_and_live_frames_stay_in_order_without_loss():
+    async def main():
+        hub = Hub(queue_size=5, ring_size=100)
+        for n in range(1, 21):
+            hub.publish({"n": n})
+        sock = FakeSocket()
+        task = asyncio.create_task(hub.serve(sock, after=0, epoch=hub.epoch))
+        await asyncio.sleep(0)
+        for n in range(21, 25):
+            hub.publish({"n": n})
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+        assert [f["seq"] for f in sock.sent] == list(range(1, 25))
+        sock.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_ring_size_from_env_with_default(monkeypatch):
+    monkeypatch.delenv("WS_REPLAY_FRAMES", raising=False)
+    assert Hub().ring_size == 1000
+    monkeypatch.setenv("WS_REPLAY_FRAMES", "25")
+    assert Hub().ring_size == 25
+    assert Hub(ring_size=4).ring_size == 4
+
+
+def test_epochs_differ_per_hub():
+    assert Hub().epoch != Hub().epoch
+
+
+def test_fresh_sequenced_socket_gets_the_cursor_so_a_drop_before_any_event_still_resumes():
+    async def main():
+        hub = Hub()
+        hub.publish({"n": 1})
+        hub.publish({"n": 2})
+        first = FakeSocket()
+        task = await _served(hub, first, sequenced=True)
+        assert first.sent == [{"type": "cursor", "epoch": hub.epoch, "seq": 2}]
+        first.disconnect.set()
+        await task
+        hub.publish({"n": 3})  # while disconnected, before the gateway saw any event
+        again = FakeSocket()
+        task = await _served(hub, again, after=first.sent[0]["seq"], epoch=first.sent[0]["epoch"])
+        assert again.sent == [{"n": 3, "seq": 3, "epoch": hub.epoch}]
+        again.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_ring_byte_cap_evicts_oldest_and_resume_reports_overflow():
+    async def main():
+        big = "x" * 400
+        hub = Hub(ring_size=100, ring_bytes=1000)
+        for n in range(1, 6):
+            hub.publish({"n": n, "pad": big})
+        assert [s for s, *_ in hub._ring] == [4, 5]
+        sock = FakeSocket()
+        task = await _served(hub, sock, after=1, epoch=hub.epoch)
+        assert sock.sent[0] == {"type": "gap", "reason": "overflow", "epoch": hub.epoch, "after": 1, "seq": 3}
+        assert [f["seq"] for f in sock.sent[1:]] == [4, 5]
+        sock.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_oversized_frame_leaves_a_gap():
+    hub = Hub(ring_bytes=10)
+    hub.publish({"n": 1, "pad": "y" * 100})
+    assert not hub._ring
+    assert hub._backlog(0, hub.epoch) == [
+        {"type": "gap", "reason": "overflow", "epoch": hub.epoch, "after": 0, "seq": 1}
+    ]
+
+
+def test_negative_replay_limit_disables_retention(monkeypatch):
+    monkeypatch.setenv("WS_REPLAY_FRAMES", "-5")
+    for hub in (Hub(), Hub(ring_size=-1)):
+        hub.publish({"n": 1})
+        assert not hub._ring
+        assert hub._backlog(0, hub.epoch)[0]["reason"] == "overflow"
+
+
+def test_unsequenced_socket_gets_no_cursor_frame():
+    async def main():
+        hub = Hub()
+        sock = FakeSocket()
+        task = await _served(hub, sock)
+        assert sock.sent == []
+        sock.disconnect.set()
+        await task
+
+    asyncio.run(main())
+
+
+def test_replayed_backlog_is_released_once_sent():
+    class Payload(dict):
+        pass
+
+    async def main():
+        hub = Hub(ring_size=1)
+        payload = Payload(text="x" * 1000)
+        ref = weakref.ref(payload)
+        hub.publish({"type": "a", "payload": payload})
+        del payload
+        sock = FakeSocket()
+        task = await _served(hub, sock, after=0, epoch=hub.epoch)
+        assert sock.sent[0]["payload"] == {"text": "x" * 1000}
+        hub.publish({"type": "b"})  # evicts the replayed frame from the ring
+        await asyncio.sleep(0.01)
+        gc.collect()
+        assert ref() is None  # the socket is still open: nothing it already sent stays pinned
+        sock.disconnect.set()
+        await task
 
     asyncio.run(main())

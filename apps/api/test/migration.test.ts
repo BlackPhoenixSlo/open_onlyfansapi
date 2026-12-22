@@ -1,6 +1,6 @@
 // The data migrations on pre-existing rows, in a scratch database: drizzle/0006 (2.0 event names, plan-v5 §2.4) on
 // v4-named rows, and drizzle/0007 (email verification) on users who signed up before it. Then 0008 (the
-// analytics tables) on a fresh database.
+// analytics tables) on a fresh database. 0017 (event replay columns) on pre-existing ledger rows.
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -104,6 +104,21 @@ describe('migration 0006 (v2.0 event names)', () => {
     );
     expect(column.rows).toEqual([{ is_nullable: 'NO' }]);
     expect((await pool.query(`SELECT to_regclass('v5_event_name') AS t`)).rows).toEqual([{ t: null }]);
+    // 0017: ledger rows from before replay get a unique seq, an ingest time, no workspace and no payload (never replayed).
+    const replay = (await pool.query('SELECT seq, team_id, payload, payload_bytes, ingested_at FROM event ORDER BY seq')).rows;
+    expect(new Set(replay.map((r) => r.seq)).size).toBe(3);
+    expect(replay.map((r) => [r.team_id, r.payload, r.payload_bytes, r.ingested_at instanceof Date])).toEqual([
+      [null, null, null, true],
+      [null, null, null, true],
+      [null, null, null, true],
+    ]);
+    const payloadType = await pool.query(
+      `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'event' AND column_name IN ('payload', 'payload_bytes') ORDER BY 1`,
+    );
+    expect(payloadType.rows).toEqual([
+      { column_name: 'payload', data_type: 'jsonb' },
+      { column_name: 'payload_bytes', data_type: 'integer' },
+    ]);
     // 0007: users from before email verification are not locked out.
     expect((await pool.query(`SELECT email_verified FROM "user" WHERE id = 'usr_1'`)).rows).toEqual([{ email_verified: true }]);
   });

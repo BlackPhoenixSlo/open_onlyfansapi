@@ -58,6 +58,11 @@ describe('hygiene', () => {
     expect(ws('wss://up.example.com/ws').success).toBe(true);
     expect(ws('http://upstream:8000/ws').success).toBe(false);
     expect(ws().data?.EVENT_RETENTION_DAYS).toBe(365);
+    expect(ws().data?.EVENT_PAYLOAD_RETENTION_DAYS).toBe(7);
+    const days = (EVENT_RETENTION_DAYS: string, EVENT_PAYLOAD_RETENTION_DAYS: string) =>
+      envSchema.safeParse({ ...base, EVENT_RETENTION_DAYS, EVENT_PAYLOAD_RETENTION_DAYS });
+    expect(days('7', '7').success).toBe(true);
+    expect(days('6', '7').error?.issues[0]).toMatchObject({ path: ['EVENT_RETENTION_DAYS'] });
   });
 
   it('HELP_DEEPSEEK_API_KEY: empty or blank means unset, and the key is trimmed', () => {

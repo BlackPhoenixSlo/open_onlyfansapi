@@ -120,6 +120,20 @@
       "when": 1792276562701,
       "tag": "0016_team_members",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797880260373,
+      "tag": "0017_event_replay",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797906475255,
+      "tag": "0018_sandbox_keys",
+      "breakpoints": true
     }
   ]
 }

@@ -261,7 +261,7 @@ Paste this section, or the whole README, into the assistant. It holds everything
   elsewhere (`SKIP_DNS_CHECK=1` bypasses, only if the record is truly right), a chosen port is in use, or Docker is
   missing. Fix the named thing and run the same line again; re-running is safe and is also how updates work.
 - **Success looks like:** `Done: https://<domain> is up.` followed by numbered next steps. Verify with
-  `curl -fsS https://<domain>/healthz` → `{"ok":true}`.
+  `curl -fsS https://<domain>/healthz` → `{"ok":true,…}`.
 - **After it is up:** the person opens the URL and registers; they are signed in at once, no email step. Then set
   `REGISTRATION_OPEN=false` in `/opt/gateway/deploy/.env` and run `cd /opt/gateway/deploy && docker compose up -d`
   so nobody else can register. Connect an account from **Accounts → Connect account** in the dashboard.

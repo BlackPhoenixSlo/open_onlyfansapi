@@ -107,8 +107,8 @@ Who: owner only. Every authenticated \`/v1\` request of the workspace, newest fi
   then **Search**; **Clear** resets them; **Load more** at the bottom.
 - Click a row for the request detail (\`/logs/<id>\`): summary, request and response, **Copy as cURL** and
   **Open in playground**.
-- Credential headers are never stored. Bodies are kept for failed requests by default (\`LOG_BODIES\`), and logs for
-  14 days (\`LOG_RETENTION_DAYS\`). Playground calls show the key "Dashboard".
+- Credential headers are never stored. Bodies are kept for failed requests by default (\`LOG_BODIES\`; never for
+  \`GET /v1/events\`), and logs for 14 days (\`LOG_RETENTION_DAYS\`). Playground calls show the key "Dashboard".
 
 ## [Usage](/usage)
 

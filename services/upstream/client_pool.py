@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import weakref
 
 from of_client import OFClient
 
@@ -37,6 +38,7 @@ _POOL: dict[str, OFClient] = {}
 # a cold pool under a stampede (exactly the post-proxy-swap case) lets N
 # threads each build a client and orphan N-1 of them, unclosed.
 _LOCK = threading.Lock()
+_EVICTED: weakref.WeakSet[OFClient] = weakref.WeakSet()
 
 
 def get(account_id: str) -> OFClient:
@@ -69,6 +71,12 @@ def evict(account_id: str | None = None) -> None:
     account's client, which is the worst possible reading of a typo.
     """
     if account_id is None:
-        _POOL.clear()
-    else:
-        _POOL.pop(account_id, None)
+        while _POOL:
+            _EVICTED.add(_POOL.popitem()[1])
+    elif (c := _POOL.pop(account_id, None)) is not None:
+        _EVICTED.add(c)
+
+
+def current(client: OFClient) -> bool:
+    """False once `client` was evicted: a caller still holding it must not start another call with it."""
+    return client not in _EVICTED

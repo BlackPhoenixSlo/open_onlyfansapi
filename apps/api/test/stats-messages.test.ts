@@ -81,7 +81,9 @@ let keyB: string;
 const get = (url: string, key = keyA) => app.inject({ method: 'GET', url, headers: bearer(key) });
 const RANGE = 'from=2026-09-01&to=2026-09-04';
 const HEADER =
-  'account_id,chat_id,fan_username,message_id,created_at,direction,text,price_cents,is_free,is_opened,is_tip,tip_cents,media_count,photos,videos,gifs,audios,has_preview,is_mass,is_automated,automated_reason,is_reply,is_liked,deleted_at\n';
+  'account_id,chat_id,fan_username,message_id,created_at,direction,text,price_cents,is_free,is_opened,is_tip,tip_cents,media_count,photos,videos,gifs,audios,has_preview,is_mass,is_automated,automated_reason,is_reply,is_liked,deleted_at,queue_id\n';
+const LEGACY_HEADER =
+  'account_id,chat_id,fan_username,message_id,created_at,direction,text,price_cents,is_free,is_opened,is_tip,tip_cents,media_count,photos,videos,gifs,audios,has_preview,is_mass,is_automated,automated_reason,is_reply,is_liked,deleted_at';
 const DELETED_AT = '2026-09-03T12:00:00.000Z';
 const ALL_IDS = [1, 2, 3, 4, 8, 6, 7, 31, 32, 21, 22];
 const fans = async (q: string, key = keyA) => {
@@ -261,6 +263,7 @@ describe('stats messages', () => {
       audios: 0,
       hasPreview: false,
       isMass: false,
+      queueId: null,
       isAutomated: false,
       automatedReason: null,
       isReply: false,
@@ -272,7 +275,7 @@ describe('stats messages', () => {
     expect(res.json().items).toEqual([
       { ...m, messageId: 1, createdAt: '2026-09-01T10:00:00.000Z', direction: 'inbound', text: 'Hey & hi 😊' },
       { ...m, messageId: 2, createdAt: '2026-09-01T10:05:00.000Z', direction: 'outbound', text: 'Hello You', ...bought },
-      { ...m, messageId: 3, createdAt: '2026-09-02T09:00:00.000Z', direction: 'outbound', text: 'ok', isMass: true, priceCents: 1000, isFree: false, isOpened: true },
+      { ...m, messageId: 3, createdAt: '2026-09-02T09:00:00.000Z', direction: 'outbound', text: 'ok', isMass: true, queueId: 900, priceCents: 1000, isFree: false, isOpened: true },
       { ...m, messageId: 4, createdAt: '2026-09-02T10:00:00.000Z', direction: 'inbound', text: '-_- @name +1, "quoted"', isTip: true, tipCents: 500 },
       { ...m, messageId: 8, createdAt: '2026-09-02T10:00:00.000Z', direction: 'inbound', text: "love 'u'", gifs: 1, isReply: true, isLiked: true, deletedAt: DELETED_AT },
     ]);
@@ -289,6 +292,40 @@ describe('stats messages', () => {
       [true, 'welcome'],
       [false, null],
     ]);
+  });
+
+  it("queueId: the observed copies of one send, per chat, on the account's own outbound rows; null when unknown", async () => {
+    const copies = async (q: string, key = keyA) =>
+      ((await get(`/v1/stats/messages?${RANGE}&direction=all${q}`, key)).json().items as { accountId: number; chatId: number; messageId: number; direction: string; queueId: number | null }[])
+        .filter((m) => m.queueId !== null)
+        .map((m) => [m.accountId, m.chatId, m.messageId, m.direction, m.queueId]);
+    expect(await copies('')).toEqual([
+      [A1, 3001, 3, 'outbound', 900],
+      [A1, 3003, 32, 'outbound', 900],
+    ]);
+    expect(await copies('', limitedKeyA)).toEqual([]);
+    expect(await copies('', keyB)).toEqual([]);
+    await pool.query('UPDATE message_fact SET queue_id = 900 WHERE account_id = $1 AND message_id = 1', [A1]);
+    try {
+      expect(await copies(`&accountId=${A1}&chatId=3001`)).toEqual([[A1, 3001, 3, 'outbound', 900]]);
+    } finally {
+      await pool.query('UPDATE message_fact SET queue_id = NULL WHERE account_id = $1 AND message_id = 1', [A1]);
+    }
+    const csv = (await get(`/v1/stats/messages?${RANGE}&accountId=${A1}&chatId=3003&format=csv`)).body.split('\n');
+    const col = HEADER.trim().split(',').indexOf('queue_id');
+    expect(csv.slice(1, -1).map((line) => line.split(',')[col])).toEqual(['', '900']);
+  });
+
+  it('CSV keeps the first 24 columns where they were and appends queue_id', async () => {
+    const legacy = LEGACY_HEADER.split(',');
+    expect(HEADER.trim().split(',')).toEqual([...legacy, 'queue_id']);
+    const [header, ...rows] = (await get(`/v1/stats/messages?${RANGE}&accountId=${A1}&chatId=3003&format=csv`)).body.split('\n').slice(0, -1);
+    expect(header?.split(',').slice(0, 24)).toEqual(legacy);
+    const items = (await get(`/v1/stats/messages?${RANGE}&accountId=${A1}&chatId=3003`)).json().items as Record<string, unknown>[];
+    const camel = (c: string) => c.replace(/_(\w)/g, (_, x: string) => x.toUpperCase());
+    const field = (v: unknown) => (v === null ? '' : String(v));
+    expect(rows.map((r) => r.split(','))).toEqual(items.map((m) => [...legacy.map((c) => field(m[camel(c)])), field(m.queueId)]));
+    expect(rows.map((r) => r.split(',')[24])).toEqual(['', '900']);
   });
 
   it('pages JSON with cursor = nextCursor, across messages of the same instant, to the whole range', async () => {
@@ -332,9 +369,9 @@ describe('stats messages', () => {
     expect(res.headers['content-disposition']).toBe('attachment; filename="messages_3001_in_2026-09-01_2026-09-04.csv"');
     expect(res.body).toBe(
       HEADER +
-        '1001,3001,fan_a,1,2026-09-01T10:00:00.000Z,inbound,Hey & hi 😊,0,true,false,false,0,0,0,0,0,0,false,false,false,,false,false,\n' +
-        '1001,3001,fan_a,4,2026-09-02T10:00:00.000Z,inbound,"-_- @name +1, ""quoted""",0,true,false,true,500,0,0,0,0,0,false,false,false,,false,false,\n' +
-        `1001,3001,fan_a,8,2026-09-02T10:00:00.000Z,inbound,love 'u',0,true,false,false,0,0,0,0,1,0,false,false,false,,true,true,${DELETED_AT}\n`,
+        '1001,3001,fan_a,1,2026-09-01T10:00:00.000Z,inbound,Hey & hi 😊,0,true,false,false,0,0,0,0,0,0,false,false,false,,false,false,,\n' +
+        '1001,3001,fan_a,4,2026-09-02T10:00:00.000Z,inbound,"-_- @name +1, ""quoted""",0,true,false,true,500,0,0,0,0,0,false,false,false,,false,false,,\n' +
+        `1001,3001,fan_a,8,2026-09-02T10:00:00.000Z,inbound,love 'u',0,true,false,false,0,0,0,0,1,0,false,false,false,,true,true,${DELETED_AT},\n`,
     );
   });
 

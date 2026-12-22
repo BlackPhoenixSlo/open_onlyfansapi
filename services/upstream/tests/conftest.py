@@ -26,6 +26,7 @@ from curl_cffi.requests.headers import Headers
 import accounts
 import client_pool
 import config
+import idempotency
 import proxies
 from of_client import OFClient
 
@@ -42,6 +43,11 @@ def clean_state():
     assert accounts.account_dir("1").is_relative_to(config.STATE_DIR)
     assert "upstream-test-" in str(config.STATE_DIR)
     shutil.rmtree(config.SESSIONS_DIR, ignore_errors=True)
+    shutil.rmtree(config.STATE_DIR / "idempotency", ignore_errors=True)
+    idempotency._unkeyed.clear()
+    idempotency._resolvers.clear()
+    idempotency._unkeyed_lost.clear()
+    idempotency._started_at = 0.0
     config.PROXIES_PATH.unlink(missing_ok=True)
     client_pool.evict()
     yield

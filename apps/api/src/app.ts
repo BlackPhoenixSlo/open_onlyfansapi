@@ -20,13 +20,15 @@ import proxiesRoutes from './modules/proxies/routes.js';
 import proxyRoutes from './modules/proxy/routes.js';
 import realtimeRoutes from './modules/realtime/routes.js';
 import statsMetricsRoutes from './modules/stats/metrics-routes.js';
+import eventsRoutes from './modules/events/routes.js';
+import { eventSourceHealth } from './modules/events/source.js';
 import statsRoutes from './modules/stats/routes.js';
 import teamRoutes from './modules/team/routes.js';
 import usageRoutes from './modules/usage/routes.js';
 import webhooksRoutes from './modules/webhooks/routes.js';
 import webhookStreamRoutes, { type StreamOptions } from './modules/webhooks/stream.js';
 import whoamiRoutes from './modules/whoami/routes.js';
-import { authenticate, gateMember } from './plugins/actor.js';
+import { authenticate, gateMember, gateSandbox } from './plugins/actor.js';
 import sessionPlugin from './plugins/session.js';
 import webStatic from './plugins/web-static.js';
 
@@ -95,7 +97,10 @@ export async function buildApp(opts: AppOptions = {}) {
     options: { maxPayload: 4096, clientTracking: false, handleProtocols: (p) => (p.has('bearer') ? 'bearer' : false) },
   });
 
-  app.get('/healthz', async () => ({ ok: true }));
+  app.get('/healthz', async () => {
+    const upstreamEvents = eventSourceHealth();
+    return upstreamEvents ? { ok: true, upstreamEvents } : { ok: true };
+  });
   await app.register(openapiRoutes);
 
   await app.register(keysRoutes, { prefix: '/api/keys' });
@@ -111,6 +116,7 @@ export async function buildApp(opts: AppOptions = {}) {
   await app.register(
     async (v1) => {
       v1.addHook('onRequest', authenticate);
+      v1.addHook('onRequest', gateSandbox);
       // Members are refused every /v1 route that does not declare `config.member` (plan-team §1.5).
       v1.addHook('onRequest', gateMember);
       captureRequestLogs(v1);
@@ -127,6 +133,7 @@ export async function buildApp(opts: AppOptions = {}) {
       await v1.register(accountsRoutes);
       await v1.register(webhooksRoutes);
       await v1.register(realtimeRoutes);
+      await v1.register(eventsRoutes);
       await v1.register(statsRoutes);
       await v1.register(statsMetricsRoutes);
       await v1.register(proxyRoutes);

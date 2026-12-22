@@ -1,8 +1,10 @@
 """PATCH and DELETE /of-accounts/{id}, GET /proxies, POST /proxies/{label}/probe and the proxy_stats hook."""
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 from conftest import AUTH, FAKE_SESSION, make_account
+from curl_cffi.const import CurlECode
 from curl_cffi.requests import exceptions as curl_errors
 from fastapi.testclient import TestClient
 
@@ -146,12 +148,52 @@ def test_delete_removes_the_account_and_stops_its_pump(client, monkeypatch):
     assert proxies.get_by_label("acct-100001")["assigned_account_ids"] == ["100001"]  # kept for a re-connect
 
 
+def test_delete_announces_accounts_disconnected_once_through_the_reconcile(monkeypatch):
+    """The real reconcile (pumps on a stub source, never OF) is the one place that announces a removal."""
+    async def idle(client):
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(upstream.supervisor, "source", idle)
+    monkeypatch.setattr(upstream.supervisor, "client_factory", lambda aid: SimpleNamespace(proxy_url="http://203.0.113.10:8080"))
+    monkeypatch.setattr(upstream.supervisor, "pollers", {})
+    make_account("100001")
+    frames = []
+    monkeypatch.setattr(upstream.supervisor.hub, "publish", frames.append)
+    with TestClient(upstream.app) as c:
+        c.portal.call(upstream.supervisor.reconcile)
+        assert c.delete("/of-accounts/100001", headers=AUTH).status_code == 204
+        assert c.delete("/of-accounts/100001", headers=AUTH).status_code == 404
+        c.portal.call(upstream.supervisor.reconcile)
+    [frame] = frames
+    assert (frame["type"], frame["account_id"], frame["payload"]) == (
+        "accounts.disconnected", 100001, {"state": "disconnected"})
+    assert frame["id"].startswith("accounts.disconnected:100001:") and frame["amount_cents"] is None
+    assert FAKE_SESSION["headers"]["x_bc"] not in str(frame)
+
+
+def test_a_delete_before_any_periodic_reconcile_is_still_announced(monkeypatch):
+    """Startup records which accounts have a session before it takes requests, so the first DELETE has a baseline."""
+    async def no_loop(interval=0):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(upstream.supervisor, "run", no_loop)
+    make_account("100001")
+    frames = []
+    monkeypatch.setattr(upstream.supervisor.hub, "publish", frames.append)
+    with TestClient(upstream.app) as c:
+        assert c.delete("/of-accounts/100001", headers=AUTH).status_code == 204
+    assert [(f["type"], f["account_id"]) for f in frames] == [("accounts.disconnected", 100001)]
+
+
 @pytest.mark.parametrize("aid", ["100009", "abc"])
-def test_delete_unknown_account_is_404(client, aid):
+def test_delete_unknown_account_is_404(client, aid, monkeypatch):
+    frames = []
+    monkeypatch.setattr(upstream.supervisor.hub, "publish", frames.append)
     make_account("100001")
     r = client.delete(f"/of-accounts/{aid}", headers=AUTH)
     assert (r.status_code, r.json()["error"]["code"]) == (404, "account_not_found")
-    assert accounts.is_account("100001") and client.reconciled == []
+    assert accounts.is_account("100001") and client.reconciled == [] and frames == []
 
 
 # ─── GET /proxies ──────────────────────────────────────────────────
@@ -386,7 +428,8 @@ def test_list_users_rescued_from_a_warmup_blip_counts_no_failure(monkeypatch):
 
 def test_each_post_attempt_carries_the_content_type(monkeypatch):
     c = _cold_client(monkeypatch, SimpleNamespace(status_code=200, ok=True, text="hash", raise_for_status=lambda: None))
-    sent, answer = [], _flaky(curl_errors.ProxyError("blip"), SimpleNamespace(status_code=200, ok=True, headers={}))
+    tunnel = curl_errors.ProxyError("curl: (56) CONNECT tunnel failed, response 403", CurlECode.RECV_ERROR)
+    sent, answer = [], _flaky(tunnel, SimpleNamespace(status_code=200, ok=True, headers={}))
 
     def request(method, url, **kw):
         sent.append(kw["headers"])

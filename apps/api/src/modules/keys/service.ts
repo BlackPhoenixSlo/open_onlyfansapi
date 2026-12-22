@@ -6,6 +6,7 @@ import { AppError } from '../../lib/errors.js';
 import { newId, newKeySecret } from '../../lib/ids.js';
 import { hashKey } from '../../plugins/actor.js';
 import { assertAllowlistOwned } from '../accounts/ownership.js';
+import { assertSandboxAllowlist } from '../proxy/sandbox.js';
 
 type Row = typeof apiKey.$inferSelect;
 
@@ -16,6 +17,7 @@ function toApiKey(row: Row): ApiKey {
     start: row.start,
     scope: row.scope,
     allowedAccountIds: row.allowedAccountIds,
+    sandbox: row.sandbox,
     createdAt: row.createdAt.toISOString(),
     lastUsedAt: row.lastUsedAt?.toISOString() ?? null,
     revokedAt: row.revokedAt?.toISOString() ?? null,
@@ -32,9 +34,10 @@ export async function listKeys(teamId: string): Promise<ApiKey[]> {
 export async function createKey(
   teamId: string,
   userId: string,
-  input: { name: string; scope: KeyScope; allowedAccountIds: number[] | null },
+  input: { name: string; scope: KeyScope; allowedAccountIds: number[] | null; sandbox: boolean },
 ): Promise<{ key: ApiKey; secret: string }> {
-  await assertAllowlistOwned(teamId, input.allowedAccountIds ?? []);
+  if (input.sandbox) assertSandboxAllowlist(input.allowedAccountIds ?? []);
+  else await assertAllowlistOwned(teamId, input.allowedAccountIds ?? []);
   const secret = newKeySecret();
   const [row] = await db
     .insert(apiKey)
@@ -43,9 +46,10 @@ export async function createKey(
       teamId,
       name: input.name,
       start: secret.slice(0, 12),
-      keyHash: hashKey(secret),
+      keyHash: input.sandbox ? `sandbox:${hashKey(secret)}` : hashKey(secret),
       scope: input.scope,
       allowedAccountIds: input.allowedAccountIds,
+      sandbox: input.sandbox,
       createdBy: userId,
     })
     .returning();
@@ -63,7 +67,12 @@ export async function updateKey(
     if (!row) throw notFound();
     return toApiKey(row);
   }
-  if (patch.allowedAccountIds) await assertAllowlistOwned(teamId, patch.allowedAccountIds);
+  if (patch.allowedAccountIds) {
+    const [current] = await db.select({ sandbox: apiKey.sandbox }).from(apiKey).where(active).limit(1);
+    if (!current) throw notFound();
+    if (current.sandbox) assertSandboxAllowlist(patch.allowedAccountIds);
+    else await assertAllowlistOwned(teamId, patch.allowedAccountIds);
+  }
   const [row] = await db.update(apiKey).set(patch).where(active).returning();
   if (!row) throw notFound();
   return toApiKey(row);

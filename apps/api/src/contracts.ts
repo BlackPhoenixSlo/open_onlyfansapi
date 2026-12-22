@@ -13,6 +13,7 @@ export const apiKey = z.object({
   start: z.string(),
   scope: keyScope,
   allowedAccountIds: z.array(z.number().int()).nullable(),
+  sandbox: z.boolean(),
   createdAt: z.string(),
   lastUsedAt: z.string().nullable(),
   revokedAt: z.string().nullable(),
@@ -27,6 +28,7 @@ export const createKeyBody = z.object({
   name: keyName,
   scope: keyScope.default('read'),
   allowedAccountIds: allowedAccountIds.default(null),
+  sandbox: z.boolean().default(false),
 });
 export type CreateKeyBody = z.input<typeof createKeyBody>;
 
@@ -339,7 +341,8 @@ export type HelpAnswer = z.infer<typeof helpAnswer>;
 // Webhooks
 /**
  * The event catalogue (plan-v5 §1.12, §2.4): every in-scope event name of the reference API, plus our own
- * `posts.expired`, `webhook.test` and `upstream.*` (every opaque upstream event, as `upstream.<name>`).
+ * `posts.expired`, `media_uploads.processing`, `webhook.test` and `upstream.*` (every opaque upstream event, as
+ * `upstream.<name>`).
  * Each description says whether the event is emitted, TBC (the OF source is known but not mapped yet; until then
  * such frames may arrive as `upstream.<name>`) or never (no source in a self-hosted gateway).
  */
@@ -369,6 +372,7 @@ export const webhookEventType = z.enum([
   'accounts.authentication_failed',
   'accounts.otp_code_required',
   'accounts.face_otp_required',
+  'media_uploads.processing',
   'media_uploads.completed',
   'media_uploads.failed',
   'webhook.test',
@@ -386,7 +390,7 @@ export const WEBHOOK_EVENTS: Record<WebhookEventType, { description: string; sta
   'messages.deleted': { description: "A message in one of the account's chats was deleted", status: 'emitted' },
   'messages.liked': { description: 'A fan liked a message', status: 'tbc' },
   'messages.unliked': { description: 'A fan unliked a message', status: 'tbc' },
-  'chat_queue.updated': { description: 'A mass-message queue made progress', status: 'tbc' },
+  'chat_queue.updated': { description: "A broadcast's sent or viewed count grew", status: 'emitted' },
   'chat_queue.finished': { description: 'A mass-message queue finished', status: 'emitted' },
   'subscriptions.new': { description: 'A fan subscribed to a connected account', status: 'emitted' },
   'subscriptions.renewed': { description: 'A fan renewed a subscription', status: 'emitted' },
@@ -400,11 +404,12 @@ export const WEBHOOK_EVENTS: Record<WebhookEventType, { description: string; sta
   'transactions.new': { description: 'A new earnings transaction', status: 'emitted' },
   'accounts.connected': { description: 'An account was connected for the first time', status: 'emitted' },
   'accounts.reconnected': { description: 'An account that already had a session was connected again', status: 'emitted' },
-  'accounts.disconnected': { description: 'An account was disconnected', status: 'never' },
+  'accounts.disconnected': { description: 'An account was disconnected', status: 'emitted' },
   'accounts.session_expired': { description: "A connected account's session expired; reconnect it", status: 'emitted' },
   'accounts.authentication_failed': { description: 'Connecting an account failed', status: 'never' },
   'accounts.otp_code_required': { description: 'Connecting an account needs an OTP code', status: 'never' },
   'accounts.face_otp_required': { description: 'Connecting an account needs a face check', status: 'never' },
+  'media_uploads.processing': { description: 'A media upload was received and is being stored', status: 'emitted' },
   'media_uploads.completed': { description: 'A media upload completed', status: 'emitted' },
   'media_uploads.failed': { description: 'A media upload failed', status: 'emitted' },
   'webhook.test': { description: "Sent by the Test action, regardless of the endpoint's event filter", status: 'emitted' },
@@ -502,6 +507,24 @@ export type WebhookDeliveryList = z.infer<typeof webhookDeliveryList>;
  * happened (ISO 8601).
  */
 export type GatewayEvent = { id: string; type: string; accountId: number | null; ts: string; data: unknown };
+
+/** `GET /v1/events`: the caller's retained events after the cursor `after` (a `seq`; 0 = the oldest), in ingest order. */
+export const eventReplayQuery = z.object({
+  after: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+  accountId: z.coerce.number().int().positive().max(2_147_483_647).optional(),
+});
+/** Each event is a webhook body (`event`, `account_id`, `payload`) plus its cursor `seq`, ledger `id` and `ts`. */
+export const eventReplay = z.object({
+  events: z.array(
+    z.object({ seq: z.number().int(), id: z.string(), ts: z.string(), event: z.string(), account_id: z.string(), payload: z.unknown() }),
+  ),
+  /** Events after `after` may be missing: their payload expired, or the cursor is unknown, gone or expired. */
+  gap: z.boolean(),
+  /** The cursor for the next call; past any expired events skipped. */
+  next: z.number().int(),
+});
+export type EventReplay = z.infer<typeof eventReplay>;
 
 /** One finished delivery attempt, as `GET /api/webhooks/stream` sends it to the dashboard (`event: delivery`). */
 /** A finished delivery attempt: sent (2xx), will be retried, or out of attempts. */
@@ -909,6 +932,8 @@ export const statsMessage = z.object({
   /** Some media is shown free before purchase (OF's `previews`). */
   hasPreview: z.boolean(),
   isMass: z.boolean(),
+  /** OF's `queueId` on an outbound message: copies in several chats with one id are the observed copies of one send (the `chat_queue.*` id for a broadcast). Null on inbound or when none is stored. Not delivery or read evidence. */
+  queueId: z.number().int().nullable(),
   isAutomated: z.boolean(),
   /** Why `isAutomated`: the welcome message or a known automation's text; null when not automated. */
   automatedReason: z.enum(['welcome', 'automation']).nullable(),

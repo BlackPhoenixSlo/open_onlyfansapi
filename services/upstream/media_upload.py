@@ -4,6 +4,7 @@ import hashlib
 import re
 import secrets
 import uuid
+from pathlib import Path
 
 from curl_cffi import CurlMime, requests
 
@@ -15,10 +16,19 @@ PART_SIZE = 5 * 1024 * 1024
 STORAGE = "https://of2transcoder.s3-accelerate.amazonaws.com/"
 
 
-def _lookup(client: OFClient, data: bytes) -> int | None:
-    parts = [hashlib.md5(data[i:i + PART_SIZE]).digest() for i in range(0, len(data), PART_SIZE)]
+def _part(path: Path, n: int) -> bytes:
+    with open(path, "rb") as f:
+        f.seek((n - 1) * PART_SIZE)
+        return f.read(PART_SIZE)
+
+
+def _lookup(client: OFClient, path: Path, size: int) -> int | None:
+    parts = []
+    with open(path, "rb") as f:
+        while chunk := f.read(PART_SIZE):
+            parts.append(hashlib.md5(chunk).digest())
     key = parts[0].hex() if len(parts) == 1 else f"{hashlib.md5(b''.join(parts)).hexdigest()}-{len(parts)}"
-    response = client.get(f"{API_BASE}/vault/media/hash", params={"h": key, "size": len(data)})
+    response = client.get(f"{API_BASE}/vault/media/hash", params={"h": key, "size": size})
     if response.status_code == 404:
         return None
     if not 200 <= response.status_code < 300:
@@ -31,8 +41,8 @@ def _lookup(client: OFClient, data: bytes) -> int | None:
     return int(item.get("id") or item["mediaId"])
 
 
-def _store(client: OFClient, data: bytes, filename: str, content_type: str) -> dict:
-    count = (len(data) + PART_SIZE - 1) // PART_SIZE
+def _store(client: OFClient, path: Path, size: int, filename: str, content_type: str) -> dict:
+    count = (size + PART_SIZE - 1) // PART_SIZE
     key = f"upload/{uuid.uuid4()}/{secrets.randbelow(10**12)}/{filename}"
     common = {"secure": False, "userPrefix": "upload"}
     signed = client.post_json(f"{API_BASE}/upload/signed/create", json_body={
@@ -46,7 +56,7 @@ def _store(client: OFClient, data: bytes, filename: str, content_type: str) -> d
     done = []
     for n in range(1, count + 1):
         try:
-            response = requests.put(urls[n], data=data[(n - 1) * PART_SIZE:n * PART_SIZE],
+            response = requests.put(urls[n], data=_part(path, n),
                                     headers={"Content-Type": content_type}, proxies=dict(client.http.proxies or {}),
                                     timeout=60, allow_redirects=False)
         except requests.exceptions.RequestException:
@@ -94,15 +104,17 @@ def _register(client: OFClient, file: dict) -> dict:
     return media
 
 
-def upload(client: OFClient, data: bytes, filename: str, content_type: str) -> dict:
-    if (not data or not filename.strip() or filename in {".", ".."} or len(filename) > 255
+def upload(client: OFClient, path: Path, filename: str, content_type: str) -> dict:
+    """Upload the file at `path`, reading at most one PART_SIZE part into memory at a time."""
+    size = path.stat().st_size
+    if (not size or not filename.strip() or filename in {".", ".."} or len(filename) > 255
             or re.search(r"[/\\\x00-\x1f\x7f]", filename)
             or not re.fullmatch(r"(audio|video|image)/[\w.+-]+", content_type, re.ASCII)):
         raise ApiError(422, "invalid_upload")
     try:
-        media_id = _lookup(client, data)
-        item = media_id if media_id else _register(client, _store(client, data, filename, content_type))
+        media_id = _lookup(client, path, size)
+        item = media_id if media_id else _register(client, _store(client, path, size, filename, content_type))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
         raise ApiError(502, "invalid_upload_response") from None
-    return {"size": len(data), "filename": filename, "media_id": media_id,
+    return {"size": size, "filename": filename, "media_id": media_id,
             "send_with": [item], "deduped": media_id is not None}

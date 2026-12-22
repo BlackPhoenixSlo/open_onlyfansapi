@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { db } from '../../db/index.js';
 import { accountWorkspace, teamBackend } from '../../db/schema.js';
 import { AppError } from '../../lib/errors.js';
@@ -9,13 +9,24 @@ import type { Actor } from '../../plugins/actor.js';
 // upstream. A workspace sees and uses only the accounts it owns.
 
 /**
+ * Held while a ledger row takes its `seq` and commits (so `seq` order is commit order, `GET /v1/events`) and while an
+ * account gets its first owner (so no event commits unowned after the claim).
+ */
+export const EVENT_SEQ_LOCK = 0x65767473;
+
+export const lockEventSeq = (tx: Pick<typeof db, 'execute'>) => tx.execute(sql`select pg_advisory_xact_lock(${EVENT_SEQ_LOCK}::bigint)`);
+
+/**
  * Records that `accountId` belongs to the linked workspace `teamId`: a dashboard connect, and the operator's
  * `analytics:claim` / `analytics:backfill` for an account connected outside the dashboard. Idempotent; 409
  * `team_not_linked` for an unlinked workspace, 409 `account_workspace_conflict` when another workspace owns it.
  */
 export async function claimAccount(teamId: string, accountId: number): Promise<void> {
   await assertTeamLinked(teamId);
-  await db.insert(accountWorkspace).values({ accountId, teamId }).onConflictDoNothing();
+  await db.transaction(async (tx) => {
+    await lockEventSeq(tx);
+    await tx.insert(accountWorkspace).values({ accountId, teamId }).onConflictDoNothing();
+  });
   await assertNotOwnedElsewhere(teamId, accountId);
 }
 
@@ -33,13 +44,22 @@ export async function ownedAccountIds(teamId: string): Promise<number[]> {
   return rows.map((r) => r.id);
 }
 
-/** The workspace that owns `accountId` and whether it is linked, or null when no workspace owns it. */
-export async function accountOwner(accountId: number): Promise<{ teamId: string; linked: boolean } | null> {
-  const [row] = await db
+/**
+ * The workspace that owns `accountId` and whether it is linked, or null when no workspace owns it. `lock` (inside
+ * `tx`) holds the ownership row until `tx` ends, so a concurrent reassignment waits.
+ */
+export async function accountOwner(
+  accountId: number,
+  tx: Pick<typeof db, 'select'> = db,
+  lock = false,
+): Promise<{ teamId: string; linked: boolean } | null> {
+  const query = tx
     .select({ teamId: accountWorkspace.teamId, linked: teamBackend.teamId })
     .from(accountWorkspace)
     .leftJoin(teamBackend, eq(teamBackend.teamId, accountWorkspace.teamId))
-    .where(eq(accountWorkspace.accountId, accountId));
+    .where(eq(accountWorkspace.accountId, accountId))
+    .$dynamic();
+  const [row] = await (lock ? query.for('share', { of: accountWorkspace }) : query);
   return row ? { teamId: row.teamId, linked: row.linked !== null } : null;
 }
 

@@ -95,7 +95,8 @@ Each message carries, as JSON fields (CSV columns in snake_case, in this order):
 `messageId`, `createdAt`, `direction` (`inbound` = the fan's), `text`, `priceCents`, `isFree`, `isOpened`, `isTip`,
 `tipCents`, `mediaCount`, `photos`, `videos`, `gifs`, `audios`, `hasPreview`, `isMass`, `isAutomated`, `automatedReason`
 (`welcome`, `automation`, or null when not automated; empty in the CSV), `isReply`, `isLiked`, `deletedAt` (ISO time, or
-null; empty in the CSV). `isOpened` and `tipCents` are stored columns (the one-time fill
+null; empty in the CSV), `queueId` (OF's queue id on an outbound message; null on inbound or when none is stored;
+empty in the CSV; last, so the columns before it keep their positions). `isOpened` and `tipCents` are stored columns (the one-time fill
 of migration 0013 handles JSON numbers; rows are re-derived by the next backfill that reads them); the other detail fields are read from OF's stored message object
 (`raw`) when the export runs, so no backfill is needed for messages already stored:
 
@@ -108,6 +109,7 @@ of migration 0013 handles JSON numbers; rows are re-derived by the next backfill
 | `mediaCount` | `mediaCount`, else `media` length | Stored column. |
 | `photos`, `videos`, `gifs`, `audios` | `media[].type` (`photo`, `video`, `gif`, `audio`) | Counts only; the files are not stored. A GIPHY gif (`giphyId` set) adds 1 to `gifs` and is not in `mediaCount`, as in OF. Other types count only in `mediaCount`. |
 | `hasPreview` | `previews` | Not empty: some media ids are shown free before purchase. |
+| `queueId` | `queueId` | Stored column, outbound rows only (null on inbound, or when the stored message has none). Rows of several chats with one `queueId` are the observed copies of one send; for a broadcast it is the queue id of its `chat_queue.finished` / `chat_queue.updated` ([webhooks](webhooks.md)). Only copies a backfill or live event stored are listed: a fan with no row is unknown, not undelivered, and a row is not proof the fan received or read it (`isOpened` is OF's purchase flag). Within the key's own accounts only. |
 | `isReply` | `replyToMessage` | An object: the message quotes another. |
 | `isLiked` | `isLiked` | The other side liked it (on an outbound message, the fan). |
 
@@ -169,7 +171,7 @@ accounts selected it is left out of Fan CVR. `dmMessages`, `dmPpvs` and `ppv` co
 
 Between backfills, the upstream's `messages.received` and `messages.sent` events for a claimed account (one with an
 `account_workspace` row) add the message's `message_fact` row, derived with the backfill's own mapper, and
-`messages.deleted` marks it deleted ([unsent messages](#stored-messages-and-export)). Events for unclaimed accounts are ignored, and `chat_queue.finished` (a finished broadcast, [webhooks](webhooks.md)) changes no analytics (`message_fact`); it is only counted in the event ledger's `GET /v1/stats`. The latency is the upstream's delivery over
+`messages.deleted` marks it deleted ([unsent messages](#stored-messages-and-export)). Events for unclaimed accounts are ignored, and `chat_queue.finished` and `chat_queue.updated` (a finished broadcast and its later count growth, [webhooks](webhooks.md)) change no analytics (`message_fact`); they are only counted in the event ledger's `GET /v1/stats`. The latency is the upstream's delivery over
 its event socket (OF's own socket, then one hop to the gateway, usually seconds; `messages.sent` is polled
 ([webhooks](webhooks.md))); events missed while the gateway is
 down or reconnecting are not replayed, so a backfill is still the complete view of the messages that exist. It

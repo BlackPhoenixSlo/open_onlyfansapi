@@ -1,5 +1,5 @@
 import { desc, sql } from 'drizzle-orm';
-import { bigint, boolean, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
+import { bigint, bigserial, boolean, doublePrecision, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
 import { organization, user } from './auth-schema.js';
 
 export * from './auth-schema.js';
@@ -24,6 +24,8 @@ export const apiKey = pgTable(
     keyHash: text('key_hash').notNull().unique(),
     scope: text('scope', { enum: ['read', 'write'] }).notNull(),
     allowedAccountIds: integer('allowed_account_ids').array(),
+    /** Answered by the in-gateway fake (modules/proxy/sandbox.ts), never the upstream. Fixed at creation. */
+    sandbox: boolean('sandbox').default(false).notNull(),
     createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -147,7 +149,7 @@ export const webhookDelivery = pgTable(
 
 /**
  * The event ledger (`evt_…`): one row per upstream event of a stored type (the catalogue minus `webhook.test` and
- * `upstream.*`). No payload, no team id: it feeds `/v1/stats`. `created_at` is the event's time (the frame's `ts`).
+ * `upstream.*`). It feeds `/v1/stats` and `GET /v1/events`. `created_at` is the event's time (the frame's `ts`).
  */
 export const event = pgTable(
   'event',
@@ -159,10 +161,54 @@ export const event = pgTable(
     /** The frame's `id`; null = not deduplicated. */
     dedupKey: text('dedup_key'),
     createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).defaultNow().notNull(),
+    /** Ingest order, assigned under `EVENT_SEQ_LOCK` so a row is visible before any higher `seq` is (the replay cursor). */
+    seq: bigserial('seq', { mode: 'number' }).notNull(),
+    /** The workspace that owned the account at ingest; null = none. */
+    teamId: text('team_id'),
+    /** When the row committed (`seq` order); `EVENT_PAYLOAD_RETENTION_DAYS` counts from here. */
+    ingestedAt: timestamp('ingested_at', { withTimezone: true, precision: 3 }).default(sql`clock_timestamp()`).notNull(),
+    /**
+     * The frame's payload as its JSON text in a jsonb string, for owned accounts until `EVENT_PAYLOAD_RETENTION_DAYS`;
+     * null = none or expired. A string, not the value: a jsonb value rejects `\u0000` and lone surrogates, and node-pg
+     * would read big integers back rounded.
+     */
+    payload: jsonb('payload').$type<string>(),
+    /** UTF-8 bytes of that text, so `GET /v1/events` sizes a page before it reads payloads. */
+    payloadBytes: integer('payload_bytes'),
   },
   (t) => [
     index('event_created_idx').on(t.createdAt),
     uniqueIndex('event_dedup_idx').on(t.dedupKey).where(sql`${t.dedupKey} is not null`),
+    uniqueIndex('event_seq_idx').on(t.seq),
+    index('event_team_seq_idx').on(t.teamId, t.seq),
+    index('event_payload_ingested_idx').on(t.ingestedAt).where(sql`${t.payload} is not null`),
+  ],
+);
+
+/**
+ * One synthetic send of a sandbox key (modules/proxy/sandbox.ts): the sandbox's chat history, idempotency record and
+ * `GET /v1/events` feed, apart from the ledger. `seq` is both the message id and the event `seq`. Rows live 24 h.
+ */
+export const sandboxMessage = pgTable(
+  'sandbox_message',
+  {
+    seq: bigserial('seq', { mode: 'number' }).primaryKey(),
+    eventId: text('event_id').notNull(),
+    teamId: text('team_id')
+      .notNull()
+      .references(() => organization.id, { onDelete: 'cascade' }),
+    accountId: integer('account_id').notNull(),
+    fanId: integer('fan_id').notNull(),
+    idempotencyKey: text('idempotency_key'),
+    text: text('text').notNull(),
+    price: doublePrecision('price').notNull(),
+    lockedText: boolean('locked_text').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).default(sql`clock_timestamp()`).notNull(),
+  },
+  (t) => [
+    index('sandbox_message_team_seq_idx').on(t.teamId, t.seq),
+    uniqueIndex('sandbox_message_idempotency_idx').on(t.teamId, t.accountId, t.idempotencyKey).where(sql`${t.idempotencyKey} is not null`),
+    index('sandbox_message_created_idx').on(t.createdAt),
   ],
 );
 

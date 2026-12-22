@@ -1,25 +1,44 @@
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import tempfile
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
+import anyio
 from curl_cffi import requests
 from fastapi import APIRouter, Header, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, StrictBool
-from starlette.concurrency import run_in_threadpool
 
+import config
 import events
 import media_upload
 import vault_save
-from deps import ApiError, Client
+from deps import ApiError, Client, account_client
 from routes.chats import UploadClaim
 from routes.shape import page_items
 
 router = APIRouter(prefix="/of", tags=["of-api"])
 LIMIT = 25 * 1024 * 1024
+UPLOAD_LIMIT = int(os.environ.get("MEDIA_UPLOAD_MAX_BYTES") or 1024 ** 3)
+UPLOAD_DIR = config.STATE_DIR / "uploads"
+MAX_TRACKED = 1000
+STALE_PART_S = 24 * 3600
+WRITE_CHUNK = 1024 * 1024
+MIN_FREE_BYTES = 1024 ** 3
+# Stores and disk writes have their own limits: they never take the default thread pool that sync routes share.
+_STORES = anyio.CapacityLimiter(4)
+_DISK = anyio.CapacityLimiter(8)
+_WRITE_LOCK = threading.Lock()
+_uploads: OrderedDict[tuple[int | None, str], dict] = OrderedDict()
 TYPES = {
     "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
     "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
@@ -35,31 +54,129 @@ DOWNLOAD = {200: {"content": {"application/octet-stream": BINARY}}, 206: {"descr
     "requestBody": {"required": True, "content": {mime: BINARY for mime in TYPES}},
 })
 async def upload_media(request: Request, client: Client):
-    """Upload raw media (25 MiB max). Pass send_with as mediaFiles when sending a message."""
+    """Upload raw media (MEDIA_UPLOAD_MAX_BYTES, default 1 GiB). Pass send_with as mediaFiles when sending a message."""
     mime = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if mime not in TYPES:
         raise ApiError(415, "unsupported_media_type")
-    data = bytearray()
-    async for chunk in request.stream():
-        if len(data) + len(chunk) > LIMIT:
-            raise ApiError(413, "media_too_large")
-        data.extend(chunk)
-    if not data:
-        raise ApiError(422, "empty_media")
-    upload_id = str(uuid.uuid4())
-    payload = {"id": upload_id, "size": len(data), "content_type": mime}
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > UPLOAD_LIMIT:
+        raise ApiError(413, "media_too_large")
+    if declared.isdigit():
+        await anyio.to_thread.run_sync(_room, int(declared), limiter=_DISK)
+    path, size = await spool(request.stream(), UPLOAD_LIMIT)
     try:
-        result = await run_in_threadpool(media_upload.upload, client, bytes(data), "upload." + TYPES[mime], mime)
-    except Exception:
-        publish_upload(request, client, "failed", payload)
+        if not size:
+            raise ApiError(422, "empty_media")
+        upload_id = str(uuid.uuid4())
+        payload = {"id": upload_id, "size": size, "content_type": mime}
+        account, key = int(client.user_id), (_account(request.headers.get("x-of-proxy-account-id")), upload_id)
+        state = {"status": "processing", "size": size, "content_type": mime, "media_id": None}
+        _track(key, state)
+        publish_upload(request, account, "processing", payload)
+        def store():
+            current = account_client(request, request.headers.get("x-of-proxy-account-id"))
+            if current is not client:
+                raise ApiError(409, "account_changed")
+            return media_upload.upload(current, path, "upload." + TYPES[mime], mime)
+
+        try:
+            result = await anyio.to_thread.run_sync(store, limiter=_STORES)
+            state.update(status="completed", media_id=result["media_id"])
+        except BaseException as e:
+            state.update(status="failed", error=e.code if isinstance(e, ApiError) else "upload_failed")
+            _track(key, state)
+            publish_upload(request, account, "failed", payload)
+            raise
+        _track(key, state)
+        publish_upload(request, account, "completed", {**payload, "media_id": result["media_id"]})
+        return {**result, "upload_id": upload_id}
+    finally:
+        path.unlink(missing_ok=True)
+
+
+async def spool(stream, limit: int) -> tuple[Path, int]:
+    """Write `stream` to a private temp file under the state dir (never RAM-backed /tmp); 413 past `limit`,
+    507 when the volume would keep less than MIN_FREE_BYTES. Disk work runs off the event loop."""
+    fd, name = await anyio.to_thread.run_sync(_open_part, limiter=_DISK)
+    path, size, buf = Path(name), 0, bytearray()
+    try:
+        with os.fdopen(fd, "wb") as f:
+            async for chunk in stream:
+                size += len(chunk)
+                if size > limit:
+                    raise ApiError(413, "media_too_large")
+                buf += chunk
+                if len(buf) >= WRITE_CHUNK:
+                    await anyio.to_thread.run_sync(_write, f, buf, limiter=_DISK)
+                    buf = bytearray()
+            if buf:
+                await anyio.to_thread.run_sync(_write, f, buf, limiter=_DISK)
+    except BaseException:
+        path.unlink(missing_ok=True)
         raise
-    publish_upload(request, client, "completed", {**payload, "media_id": result["media_id"]})
-    return {**result, "upload_id": upload_id}
+    return path, size
 
 
-def publish_upload(request, client, status, payload):
+def _open_part() -> tuple[int, str]:
+    sweep_parts(STALE_PART_S)
+    return tempfile.mkstemp(suffix=".part", dir=UPLOAD_DIR)
+
+
+def _room(size: int) -> None:
+    """Every spool checks the volume's real free space, so concurrent uploads together keep the headroom."""
+    if shutil.disk_usage(UPLOAD_DIR).free - size < MIN_FREE_BYTES:
+        raise ApiError(507, "insufficient_storage")
+
+
+def _write(f, data: bytearray) -> None:
+    with _WRITE_LOCK:
+        _room(len(data))
+        f.write(data)
+        f.flush()
+
+
+def sweep_parts(max_age_s: float) -> None:
+    """Drop .part files older than `max_age_s` that a crash left behind; a live upload ends long before STALE_PART_S."""
+    cutoff = time.time() - max_age_s
+    for part in config.ensure_dir(UPLOAD_DIR).glob("*.part"):
+        try:
+            if os.path.getmtime(part) <= cutoff:
+                part.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+
+
+def _account(raw: str | None) -> int | None:
+    raw = (raw or "").strip()
+    return int(raw) if raw.isdigit() and len(raw) <= 19 else None
+
+
+def _track(key: tuple[int | None, str], state: dict) -> None:
+    """Oldest finished entries go first; one still processing is never dropped, or its result would be lost."""
+    _uploads[key] = state
+    if state["status"] == "processing":
+        return
+    _uploads.move_to_end(key)
+    if len(_uploads) > MAX_TRACKED:
+        finished = [k for k, v in _uploads.items() if v["status"] != "processing"]
+        for old in finished[:max(0, len(finished) - MAX_TRACKED)]:
+            del _uploads[old]
+
+
+@router.get("/media/uploads/{upload_id}/status", operation_id="media.uploads.status")
+async def upload_status(upload_id: str,
+                  x_of_proxy_account_id: Annotated[str, Header(include_in_schema=False)] = ""):
+    """processing, completed (media_id; null for a new file) or failed (error). In memory: a restart forgets it."""
+    account = _account(x_of_proxy_account_id)
+    state = _uploads.get((account, upload_id)) if account is not None else None
+    if state is None:
+        raise ApiError(404, "upload_not_found")
+    return {"upload_id": upload_id, **state}
+
+
+def publish_upload(request, account, status, payload):
     request.app.state.supervisor.hub.publish(events.event(
-        "media_uploads." + status, int(client.user_id), payload["id"], events.iso(datetime.now(UTC)), payload))
+        "media_uploads." + status, account, payload["id"], events.iso(datetime.now(UTC)), payload))
 
 
 def _download(client, item, variant, byte_range):

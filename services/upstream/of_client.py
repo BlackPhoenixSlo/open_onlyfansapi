@@ -18,11 +18,15 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from curl_cffi import requests  # Chrome TLS fingerprint via libcurl-impersonate
+from curl_cffi.const import CurlECode
 
 import accounts as account_registry
 import live_rev
@@ -33,6 +37,16 @@ from of_signer import sign
 # Dedicated logger so proxy/upstream errors are filterable from the rest
 # of the relay log noise: `grep "of-client" /tmp/of-relay.log`.
 log_of = logging.getLogger("of-client")
+
+
+def _before_dispatch(e: Exception) -> bool:
+    """A proxy failure before the request left, so a write may retry, or a deadline that passed before it started.
+    curl_cffi maps any (56) naming CONNECT to ProxyError; only a refused tunnel proves OF never saw the request."""
+    if isinstance(e, DeadlineExceeded):
+        return True
+    code = getattr(e, "code", 0)
+    return (code in (CurlECode.COULDNT_RESOLVE_PROXY, CurlECode.PROXY)
+            or code == CurlECode.RECV_ERROR and "CONNECT tunnel failed" in str(e))
 
 
 def _short_path(url: str) -> str:
@@ -51,6 +65,28 @@ APP_TOKEN = "33d57ade8c02dbc5a333db99ff9ae26a"   # OF web app constant
 API_BASE = "https://onlyfans.com/api2/v2"
 HASH_BASE = "https://cdn2.onlyfans.com/hash"
 DEFAULT_TIMEOUT_S = 30
+_clock = time.monotonic
+_deadline: ContextVar[float | None] = ContextVar("of_deadline", default=None)
+
+
+class DeadlineExceeded(requests.exceptions.Timeout):
+    """The caller's deadline passed before this attempt left: nothing was sent."""
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[None]:
+    """Every OF call and retry in this context ends within `seconds`: each call's timeout is cut to what is left,
+    and no attempt starts once it is gone."""
+    token = _deadline.set(_clock() + seconds)
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def _left() -> float | None:
+    end = _deadline.get()
+    return None if end is None else end - _clock()
 
 
 class OFAPIError(Exception):
@@ -250,7 +286,7 @@ class OFClient:
                 "Referer": "https://onlyfans.com/",
                 "User-Agent": self.user_agent,
             },
-            timeout=self.timeout_s,
+            timeout=self._timeout(),
         ), what="x-hash")
         r.raise_for_status()
         self._x_hash = r.text.strip()
@@ -315,10 +351,10 @@ class OFClient:
                 if json_body is not None:
                     headers["Content-Type"] = "application/json"
                 if method == "GET":
-                    return self.http.get(url, headers=headers, timeout=self.timeout_s)
-                return self.http.request(method, url, json=json_body,
-                                         headers=headers, timeout=self.timeout_s)
-            r = self._proxy_retry(_do, what=f"{method} {_short_path(url)}")
+                    return self.http.get(url, headers=headers, timeout=self._timeout())
+                return self.http.request(method, url, json=json_body, headers=headers,
+                                         timeout=self._timeout(), allow_redirects=False)
+            r = self._proxy_retry(_do, what=f"{method} {_short_path(url)}", write=method != "GET")
             # Opportunistic rev capture. OF echoes their current build in
             # `x-of-rev` on most /api2/v2/* responses; note() is a no-op
             # if the header's missing or unchanged so this is cheap on
@@ -356,6 +392,10 @@ class OFClient:
             )
             raise
 
+    def _timeout(self) -> float:
+        left = _left()
+        return self.timeout_s if left is None else max(0.001, min(self.timeout_s, left))
+
     def _proxy_ip(self) -> str:
         """Extract host:port from the proxy URL for logging without leaking creds."""
         if not self.proxy_url:
@@ -367,7 +407,7 @@ class OFClient:
         except Exception:
             return "?"
 
-    def _proxy_retry(self, fn, *, tries: int = 5, pause_s: float = 0.4, what: str = ""):
+    def _proxy_retry(self, fn, *, tries: int = 5, pause_s: float = 0.4, what: str = "", write: bool = False):
         """Run a raw curl_cffi call `fn`, retrying the transient datacenter
         CONNECT 403. These outages can outlast a few hundred ms (several
         concurrent calls have burned 3 x 0.4 s and failed together), so the
@@ -382,10 +422,14 @@ class OFClient:
         records its error, so a blip a retry rescues is visible without
         counting as failed."""
         for attempt in range(tries):
+            left = _left()
+            if left is not None and left <= 0:
+                raise DeadlineExceeded(f"deadline passed before {what}")
             try:
                 r = fn()
             except requests.exceptions.RequestException as e:
-                if isinstance(e, requests.exceptions.ProxyError) and attempt < tries - 1:
+                if (isinstance(e, requests.exceptions.ProxyError) and attempt < tries - 1
+                        and (not write or _before_dispatch(e))):
                     log_of.info(
                         "proxy_error_retry account=%s proxy=%s(%s) attempt=%d/%d %s err=%s",
                         self.account_id, self.proxy_label or "—", self._proxy_ip(),
@@ -393,7 +437,8 @@ class OFClient:
                     )
                     if self.proxy_label:
                         proxy_stats.record_retry(self.proxy_label, f"proxy_error: {str(e)[:160]}")
-                    time.sleep(pause_s * 2 ** attempt)
+                    pause, left = pause_s * 2 ** attempt, _left()
+                    time.sleep(pause if left is None else max(0.0, min(pause, left)))
                     continue
                 if self.proxy_label:
                     kind = ("proxy_error" if isinstance(e, requests.exceptions.ProxyError)
@@ -427,7 +472,7 @@ class OFClient:
         """request() + raise OFAPIError on non-2xx + .json() the success body.
         Treats 204 No Content as None (some OF writes return empty bodies)."""
         r = self.request(method, path_or_url, **kw)
-        if not r.ok:
+        if not r.ok or r.status_code >= 300:
             raise OFAPIError(f"{r.status_code} for {r.url}\n{r.text[:500]}", response=r)
         if r.status_code == 204 or not r.text:
             return None
@@ -1930,6 +1975,10 @@ class OFClient:
 
     def queue_message(self, body: dict) -> Any:
         return self.post_json(f"{API_BASE}/messages/queue", json_body=body)
+
+    def edit_queued_message(self, queue_id: int, body: dict) -> Any:
+        """PUT /api2/v2/messages/queue/{queue_id} — save a queued message in place."""
+        return self.put_json(f"{API_BASE}/messages/queue/{queue_id}", json_body=body)
 
     def cancel_scheduled(self, queue_id: int) -> Any:
         """DELETE /api2/v2/messages/queue/{queue_id} — cancel a scheduled send."""

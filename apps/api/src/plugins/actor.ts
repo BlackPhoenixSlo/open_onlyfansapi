@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, or } from 'drizzle-orm';
 import type { FastifyRequest } from 'fastify';
 import { db } from '../db/index.js';
 import { apiKey } from '../db/schema.js';
@@ -18,6 +18,8 @@ export type Actor = {
    * so a member is a person-bound key: `accountIds` and this list bound everything it reaches.
    */
   features: MemberFeature[];
+  /** A sandbox key: only routes declaring `config.sandbox` answer it, from synthetic data (modules/proxy/sandbox.ts). */
+  sandbox: boolean;
 } & (
   | { /** An API key. */ keyId: string; keyName: string; userId: null; role: null }
   | {
@@ -43,6 +45,7 @@ declare module 'fastify' {
   }
   interface FastifyContextConfig {
     member?: MemberAccess;
+    sandbox?: true;
   }
 }
 
@@ -85,11 +88,15 @@ function presentedSecret(request: FastifyRequest): string | undefined {
 export async function authenticate(request: FastifyRequest): Promise<void> {
   const secret = presentedSecret(request);
   if (secret !== undefined) {
+    const digest = hashKey(secret);
     const [key] = secret
       ? await db
           .select()
           .from(apiKey)
-          .where(and(eq(apiKey.keyHash, hashKey(secret)), isNull(apiKey.revokedAt)))
+          .where(and(isNull(apiKey.revokedAt), or(
+            and(eq(apiKey.sandbox, false), eq(apiKey.keyHash, digest)),
+            and(eq(apiKey.sandbox, true), eq(apiKey.keyHash, `sandbox:${digest}`)),
+          )))
           .limit(1)
       : [];
     if (!key) throw new AppError(401, 'invalid_api_key', 'The API key is invalid or revoked');
@@ -108,6 +115,7 @@ export async function authenticate(request: FastifyRequest): Promise<void> {
       role: null,
       accountIds: key.allowedAccountIds,
       features: [...memberFeature.options],
+      sandbox: key.sandbox,
     };
     return;
   }
@@ -125,7 +133,15 @@ export async function authenticate(request: FastifyRequest): Promise<void> {
     role,
     accountIds: allowedAccountIds,
     features,
+    sandbox: false,
   };
+}
+
+/** `/v1` onRequest hook after `authenticate`: a sandbox key is refused every route that does not declare `config.sandbox`. */
+export async function gateSandbox(request: FastifyRequest): Promise<void> {
+  if (request.actor.sandbox && request.routeOptions.config.sandbox !== true) {
+    throw new AppError(403, 'sandbox_unsupported', 'This route is not available to sandbox keys');
+  }
 }
 
 /**

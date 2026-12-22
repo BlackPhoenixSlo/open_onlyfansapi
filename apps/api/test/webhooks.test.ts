@@ -162,6 +162,7 @@ describe('webhooks API', () => {
       'accounts.authentication_failed',
       'accounts.otp_code_required',
       'accounts.face_otp_required',
+      'media_uploads.processing',
       'media_uploads.completed',
       'media_uploads.failed',
       'webhook.test',
@@ -177,6 +178,7 @@ describe('webhooks API', () => {
       'messages.sent',
       'messages.ppv.unlocked',
       'messages.deleted',
+      'chat_queue.updated',
       'chat_queue.finished',
       'subscriptions.new',
       'subscriptions.renewed',
@@ -186,14 +188,15 @@ describe('webhooks API', () => {
       'transactions.new',
       'accounts.connected',
       'accounts.reconnected',
+      'accounts.disconnected',
       'accounts.session_expired',
+      'media_uploads.processing',
       'media_uploads.completed',
       'media_uploads.failed',
       'webhook.test',
       'upstream.*',
     ]);
     expect(byStatus('never')).toEqual([
-      'accounts.disconnected',
       'accounts.authentication_failed',
       'accounts.otp_code_required',
       'accounts.face_otp_required',
@@ -608,7 +611,7 @@ function openStream(base: string, cookie: string): Promise<Stream> {
 const frames = (text: string, name: 'delivery' | 'event') =>
   text
     .split('\n\n')
-    .filter((f) => f.startsWith(`event: ${name}\n`))
+    .filter((f) => f.replace(/^id: \d+\n/, '').startsWith(`event: ${name}\n`))
     .map((f) => JSON.parse(f.slice(f.indexOf('data: ') + 6)));
 const notices = (text: string) => frames(text, 'delivery');
 

@@ -8,6 +8,7 @@ from conftest import frame, key_paths, make_account, new_session, payload_fixtur
 import client_pool
 import proxies
 import pump
+import session_commit
 from of_client import OFAPIError
 from of_ws import SessionExpired
 from pump import Supervisor
@@ -272,6 +273,148 @@ def test_removed_account_stops_its_pump(evicted, monkeypatch):
     asyncio.run(main())
 
 
+def test_a_removed_account_is_announced_disconnected_once(evicted):
+    async def main():
+        hub = FakeHub()
+        sup, src = supervisor(hub)
+        make_account("100001")
+        make_account("100002")
+        await sup.reconcile()
+        await settle()
+        assert pump.accounts.delete_account("100001")
+        for _ in range(3):
+            await sup.reconcile()
+            await settle()
+        [f] = hub.frames
+        assert (f["type"], f["account_id"], f["payload"], f["amount_cents"]) == (
+            "accounts.disconnected", 100001, {"state": "disconnected"}, None)
+        assert f["id"].startswith("accounts.disconnected:100001:")
+        assert src.starts == ["100001", "100002"] and src.closed == 1
+        await sup.stop()
+
+    asyncio.run(main())
+
+
+def test_no_disconnect_on_restarts_expiry_or_an_account_gone_while_down(evicted, monkeypatch):
+    async def main():
+        hub = FakeHub()
+        sup, src = supervisor(hub)
+        make_account("100001")
+        make_account("100002")
+        await sup.reconcile()
+        await settle()
+        new_session("100001", bump=5)  # a new session restarts the pump
+        src.feeds[1].put_nowait(RuntimeError("socket dropped"))  # 100002's pump crashes, then restarts
+        await settle()
+        await sup.reconcile()
+        await settle()
+        src.feeds[-1].put_nowait(SessionExpired("/users/me answered 400"))
+        await settle()
+        await sup.reconcile()
+        await settle()
+        assert [f["type"] for f in hub.frames] == ["accounts.session_expired"]
+        await sup.stop()
+
+        # A process restart: a fresh supervisor never announces what it did not see go.
+        assert pump.accounts.delete_account("100002")
+        hub2 = FakeHub()
+        sup2, _ = supervisor(hub2)
+        await sup2.reconcile()
+        await sup2.reconcile()
+        await settle()
+        assert hub2.frames == []
+        await sup2.stop()
+
+    asyncio.run(main())
+
+
+def test_a_withdrawn_capture_is_not_announced(evicted, monkeypatch):
+    """A first capture that failed validation is rolled back: it was never connected, so its removal is no
+    disconnect, even when a reconcile saw it in between."""
+    async def main():
+        hub = FakeHub()
+        sup, _ = supervisor(hub)
+        make_account("100001")
+        await sup.reconcile()
+        await settle()
+
+        def refuse(*a, **kw):
+            raise OFAPIError("401 /users/me")
+        monkeypatch.setattr(session_commit.OFClient, "from_session_file", refuse)
+        with pytest.raises(OFAPIError):
+            session_commit.commit_captured_session(
+                "100001", session_path=pump.accounts.account_dir("100001") / "latest.json", entry=None,
+                new_entry=None, snapshot=None, had_session=False, supervisor=sup)
+        assert not pump.accounts.is_account("100001")
+        await sup.reconcile()
+        await settle()
+        assert hub.frames == []
+
+        sup.withdraw("100003")  # rolled back before any reconcile saw it
+        await sup.reconcile()
+        make_account("100001")  # both connected for real later: their removals are announced
+        make_account("100003")
+        await sup.reconcile()
+        assert pump.accounts.delete_account("100001") and pump.accounts.delete_account("100003")
+        await sup.reconcile()
+        await settle()
+        assert [(f["type"], f["account_id"]) for f in hub.frames] == [
+            ("accounts.disconnected", 100001), ("accounts.disconnected", 100003)]
+        await sup.stop()
+
+    asyncio.run(main())
+
+
+def test_a_retry_that_connects_clears_the_withdrawal(evicted, monkeypatch):
+    """A failed first capture, then a successful one, with no reconcile in between: the account is connected,
+    so its later removal is announced."""
+    async def main():
+        hub = FakeHub()
+        sup, _ = supervisor(hub)
+        await sup.reconcile()
+        make_account("100001")
+        path = pump.accounts.account_dir("100001") / "latest.json"
+        commit = {"session_path": path, "entry": None, "new_entry": None, "snapshot": None, "had_session": False,
+                  "supervisor": sup}
+
+        def refuse(*a, **kw):
+            raise OFAPIError("401 /users/me")
+        monkeypatch.setattr(session_commit.OFClient, "from_session_file", refuse)
+        with pytest.raises(OFAPIError):
+            session_commit.commit_captured_session("100001", **commit)
+        make_account("100001")
+        monkeypatch.setattr(session_commit.OFClient, "from_session_file",
+                            lambda *a, **kw: SimpleNamespace(me=lambda: {"username": "u"}))
+        session_commit.commit_captured_session("100001", **commit)
+
+        await sup.reconcile()
+        assert pump.accounts.delete_account("100001")
+        await sup.reconcile()
+        await settle()
+        assert [(f["type"], f["account_id"]) for f in hub.frames] == [("accounts.disconnected", 100001)]
+        await sup.stop()
+
+    asyncio.run(main())
+
+
+def test_a_removed_session_is_announced_even_when_the_account_dir_stays(evicted):
+    async def main():
+        hub = FakeHub()
+        sup, _ = supervisor(hub)
+        make_account("100001")
+        await sup.reconcile()
+        await settle()
+        (pump.accounts.account_dir("100001") / "latest.json").unlink()
+        assert "100001" in pump.accounts.account_ids()
+        for _ in range(2):
+            await sup.reconcile()
+            await settle()
+        assert [(f["type"], f["account_id"]) for f in hub.frames] == [("accounts.disconnected", 100001)]
+        await sup.stop()
+
+    asyncio.run(main())
+
+
 def test_an_expiry_is_announced_once_per_session(evicted):
     async def main():
         hub = FakeHub()
@@ -351,6 +494,77 @@ def test_a_poller_that_dies_is_logged(evicted, caplog, monkeypatch):
         [rec] = [r for r in caplog.records if "sent poller" in r.getMessage()]
         assert rec.getMessage().startswith("sent poller died account=100001")
         assert isinstance(rec.exc_info[1], OverflowError)
+        await sup.stop()
+
+    asyncio.run(main())
+
+
+def test_partial_pointer_then_recovery_is_not_a_disconnect(evicted):
+    async def main():
+        hub = FakeHub()
+        sup, _ = supervisor(hub)
+        make_account("100001")
+        await sup.reconcile()
+        await settle()
+        pointer = pump.accounts.account_dir("100001") / "latest.json"
+        original = pointer.read_bytes()
+        for content in (b"{", b"{}", b"null", original):
+            pointer.write_bytes(content)
+            await sup.reconcile()
+            await settle()
+        assert hub.frames == []
+        pump.accounts.latest_session_path("100001").unlink()
+        await sup.reconcile()
+        await sup.reconcile()
+        assert [f["type"] for f in hub.frames] == ["accounts.disconnected"]
+        await sup.stop()
+
+    asyncio.run(main())
+
+
+def test_reconcile_during_failed_reconnect_skips_transient_absence(evicted, monkeypatch):
+    import threading
+    monkeypatch.setattr(asyncio, "to_thread", asyncio.threads.to_thread)
+
+    async def main():
+        hub = FakeHub()
+        sup, _ = supervisor(hub)
+        make_account("100001")
+        await sup.reconcile()
+        await settle()
+        pointer = pump.accounts.account_dir("100001") / "latest.json"
+        original = pointer.read_bytes()
+        absent, resume = threading.Event(), threading.Event()
+
+        def rollback(*args):
+            pointer.unlink()
+            absent.set()
+            try:
+                assert resume.wait(3)
+            finally:
+                pointer.write_bytes(original)
+
+        def refuse(*args, **kwargs):
+            raise OFAPIError("refused")
+
+        monkeypatch.setattr(session_commit, "rollback_account", rollback)
+        monkeypatch.setattr(session_commit.OFClient, "from_session_file", refuse)
+        failed = asyncio.create_task(asyncio.to_thread(
+            session_commit.commit_captured_session, "100001", session_path=pointer, entry=None,
+            new_entry=None, snapshot=(set(), {}), had_session=True, supervisor=sup))
+        try:
+            assert await asyncio.to_thread(absent.wait, 2)
+            checking = asyncio.create_task(sup.reconcile())
+            await asyncio.wait({checking}, timeout=0.15)
+        finally:
+            resume.set()
+        with pytest.raises(OFAPIError):
+            await failed
+        await checking
+        assert not hub.frames
+        assert pump.accounts.delete_account("100001")
+        await sup.reconcile()
+        assert [f["type"] for f in hub.frames] == ["accounts.disconnected"]
         await sup.stop()
 
     asyncio.run(main())

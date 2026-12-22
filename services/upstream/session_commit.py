@@ -113,9 +113,13 @@ def commit_captured_session(
         me = probe.me()
     except Exception:
         log.warning("capture: me() failed for account=%s; previous session restored", uid)
-        rollback_account(uid, snapshot)
+        with supervisor.notification_lock:
+            if not had_session:
+                supervisor.withdraw(uid)
+            rollback_account(uid, snapshot)
         raise
 
+    supervisor.connected(uid)
     if new_entry is not None:
         bind_own_proxy(uid, new_entry)
     client_pool.evict(uid)

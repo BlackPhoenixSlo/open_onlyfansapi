@@ -28,6 +28,7 @@ import browser_login
 import client_pool
 import config
 import earnings_poller
+import idempotency
 import mass_poller
 import proxies
 import proxy_stats
@@ -43,6 +44,7 @@ from deps import (  # noqa: F401  (tests override account_client)
 from of_client import OFAPIError
 from pump import Hub, Supervisor
 from routes import ROUTERS
+from routes import media as media_routes
 
 logging.basicConfig(
     level=(os.environ.get("LOG_LEVEL") or "info").upper(),
@@ -87,12 +89,19 @@ supervisor = Supervisor(hub, require_proxy=(os.environ.get("OF_REQUIRE_PROXY") o
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     config.STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # One worker (Dockerfile): every upload part at startup was left by a crash.
+    media_routes.sweep_parts(0)
     if not os.environ.get("STATIC_PARAM"):
         log.warning("STATIC_PARAM is unset: /session/bootstrap needs a static_param field "
                     "unless a session at the same OF revision already exists")
     if not supervisor.require_proxy:
         log.warning("OF_REQUIRE_PROXY is off: accounts without a proxy reach OF from this host's IP")
-    tasks = [asyncio.create_task(supervisor.run()), asyncio.create_task(hub.heartbeat())]
+    try:
+        await supervisor.baseline()
+    except Exception:  # the first reconcile records it instead
+        log.exception("account baseline failed")
+    tasks = [asyncio.create_task(supervisor.run()), asyncio.create_task(hub.heartbeat()),
+             asyncio.create_task(idempotency.expire_loop()), asyncio.create_task(idempotency.resolve_loop())]
     try:
         yield
     finally:
@@ -131,6 +140,7 @@ async def _api_error(_req: Request, e: ApiError) -> JSONResponse:
 async def _of_error(req: Request, e: OFAPIError) -> JSONResponse:
     note_of_response(req, e.response)
     status = getattr(e.response, "status_code", None) or 502
+    status = status if status >= 400 else 502
     return _error(status, "of_error", status=status)
 
 
@@ -350,13 +360,20 @@ async def of_account_update(account_id: str, body: AccountPatch) -> dict:
     return _account_row(accounts.load_meta(account_id) or {"id": account_id})
 
 
+def _delete_and_evict(account_id: str) -> bool:
+    try:
+        return accounts.delete_account(account_id)
+    finally:
+        client_pool.evict(account_id)
+
+
 @app.delete("/of-accounts/{account_id}", tags=["of-accounts"], operation_id="ofAccounts.delete", status_code=204)
 async def of_account_delete(account_id: str) -> None:
     """Disconnect an account: delete its session and meta, then stop its pump and pollers. Its proxy binding is
     kept, so a re-connect of the same account goes out through the same egress."""
-    if not account_id.isdigit() or not await run_in_threadpool(accounts.delete_account, account_id):
+    if not account_id.isdigit() or not await run_in_threadpool(idempotency.disconnect, account_id,
+                                                               lambda: _delete_and_evict(account_id)):
         raise ApiError(404, "account_not_found")
-    client_pool.evict(account_id)
     await supervisor.reconcile()
 
 
@@ -732,12 +749,23 @@ async def browser_login_stream(job_id: str, token: str = "") -> StreamingRespons
 # ─── /ws ──────────────────────────────────────────────────────────
 
 
+_MAX_SEQ = 2**53 - 1
+
+
 @app.websocket("/ws")
 async def ws_events(ws: WebSocket) -> None:
+    """Event frames. `?sequenced=1` adds `seq` and `epoch` to each; `?after=<seq>&epoch=<epoch>` also replays the
+    frames after that cursor first (see `pump.Hub`)."""
     offered = ws.scope.get("subprotocols") or []
     authed = any(hmac.compare_digest(p.encode(), _WS_PROTOCOL) for p in offered)
     if not authed or "bearer" not in offered:
         await ws.close(code=1008)
         return
+    q = ws.query_params
+    after, epoch = q.get("after"), q.get("epoch")
+    if (after is None) != (epoch is None) or (after is not None and not (
+            after.isascii() and after.isdigit() and int(after) <= _MAX_SEQ and 0 < len(epoch) <= 64)):
+        await ws.close(code=1008)
+        return
     await ws.accept(subprotocol="bearer")
-    await hub.serve(ws)
+    await hub.serve(ws, sequenced=q.get("sequenced") == "1", after=None if after is None else int(after), epoch=epoch)

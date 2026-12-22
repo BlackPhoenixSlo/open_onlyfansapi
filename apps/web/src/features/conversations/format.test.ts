@@ -22,6 +22,7 @@ const msg = (over: Partial<StatsMessage> = {}): StatsMessage => ({
   audios: 0,
   hasPreview: false,
   isMass: false,
+  queueId: null,
   isAutomated: false,
   automatedReason: null,
   isReply: false,

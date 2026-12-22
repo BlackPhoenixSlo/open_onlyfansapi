@@ -46,6 +46,8 @@ export const envSchema = z.object({
     .min(16)
     .regex(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/, 'UPSTREAM_TOKEN: use letters, digits and -._~ only (e.g. openssl rand -hex 32)'),
   UPSTREAM_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+  /** Largest `POST /v1/{account}/media/upload` body; streamed, never buffered. Keep it equal to the upstream's. */
+  MEDIA_UPLOAD_MAX_BYTES: z.coerce.number().int().positive().default(1024 ** 3),
   /** The upstream's event socket (`ws://…/ws`). Unset or empty = no event source, and `/v1/ws` answers 503. */
   UPSTREAM_WS_URL: z
     .literal('')
@@ -69,6 +71,8 @@ export const envSchema = z.object({
   WEBHOOK_RETENTION_DAYS: z.coerce.number().int().positive().default(7),
   /** Days the event ledger (`/v1/stats`) keeps. */
   EVENT_RETENTION_DAYS: z.coerce.number().int().positive().default(365),
+  /** Days the ledger keeps event payloads for `GET /v1/events`. */
+  EVENT_PAYLOAD_RETENTION_DAYS: z.coerce.number().int().positive().default(7),
   /** Analytics backfill (spec 6.1): upstream requests per account per hour, a guess at OF's tolerance. */
   ANALYTICS_REQUESTS_PER_HOUR: z.coerce.number().int().positive().default(600),
   /** Analytics backfill: delay between upstream pages, as `of_client.iter_messages`. */
@@ -96,6 +100,13 @@ export const envSchema = z.object({
 }).superRefine((e, ctx) => {
   if (e.SMTP_HOST && !e.SMTP_FROM_EMAIL && !e.SMTP_USER) {
     ctx.addIssue({ code: 'custom', path: ['SMTP_FROM_EMAIL'], message: 'SMTP_HOST is set: set SMTP_FROM_EMAIL or SMTP_USER (the sender address)' });
+  }
+  if (e.EVENT_RETENTION_DAYS < e.EVENT_PAYLOAD_RETENTION_DAYS) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['EVENT_RETENTION_DAYS'],
+      message: 'EVENT_RETENTION_DAYS must be at least EVENT_PAYLOAD_RETENTION_DAYS: the ledger would delete events before their payload expires',
+    });
   }
   if (e.SMTP_USER && !e.SMTP_PASSWORD) {
     ctx.addIssue({ code: 'custom', path: ['SMTP_PASSWORD'], message: 'SMTP_USER is set: set SMTP_PASSWORD too' });

@@ -37,9 +37,11 @@ services:
       UPSTREAM_URL: ${UPSTREAM_URL:?}
       UPSTREAM_TOKEN: ${UPSTREAM_TOKEN:?}
       UPSTREAM_TIMEOUT_MS: ${UPSTREAM_TIMEOUT_MS:-30000}
+      MEDIA_UPLOAD_MAX_BYTES: ${MEDIA_UPLOAD_MAX_BYTES:-1073741824}
       # Empty = no event source: no webhooks from upstream events, and /v1/ws answers 503.
       UPSTREAM_WS_URL: ${UPSTREAM_WS_URL:-}
       EVENT_RETENTION_DAYS: ${EVENT_RETENTION_DAYS:-365}
+      EVENT_PAYLOAD_RETENTION_DAYS: ${EVENT_PAYLOAD_RETENTION_DAYS:-7}
       # false = new sign-ups are refused (hostinger.md §6).
       REGISTRATION_OPEN: ${REGISTRATION_OPEN:-true}
       # Password reset mail. Empty SMTP_HOST = the link is printed in this service's log instead.
@@ -90,6 +92,7 @@ services:
     environment:
       UPSTREAM_TOKEN: ${UPSTREAM_TOKEN:?}
       UPSTREAM_STATE_DIR: /data
+      MEDIA_UPLOAD_MAX_BYTES: ${MEDIA_UPLOAD_MAX_BYTES:-1073741824}
       OF_REQUIRE_PROXY: ${OF_REQUIRE_PROXY:-false}
       STATIC_PARAM: ${STATIC_PARAM:-}
       BROWSERBASE_API_KEY: ${BROWSERBASE_API_KEY:-}
@@ -98,6 +101,7 @@ services:
       MASS_POLL_INTERVAL_S: ${MASS_POLL_INTERVAL_S:-120}
       EARNINGS_POLL_INTERVAL_S: ${EARNINGS_POLL_INTERVAL_S:-120}
       EXPIRED_POLL_INTERVAL_S: ${EXPIRED_POLL_INTERVAL_S:-120}
+      WS_REPLAY_FRAMES: ${WS_REPLAY_FRAMES:-1000}
     # Sessions (cookies) and proxies.json (proxy passwords): credentials. Back up encrypted.
     volumes:
       - upstream_data:/data

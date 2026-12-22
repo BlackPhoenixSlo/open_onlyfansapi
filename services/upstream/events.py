@@ -107,6 +107,12 @@ def account_event(type_: str, account_id: int, mtime: float, state: str, ts: str
     })
 
 
+def account_disconnected(account_id: int, now: datetime) -> dict:
+    """`accounts.disconnected` for an account whose stored session is gone (`DELETE /of-accounts/{id}` or otherwise)."""
+    ts = iso(now)
+    return event("accounts.disconnected", account_id, int(now.timestamp() * 1000), ts, {"state": "disconnected"})
+
+
 def _fan_data(ts: str) -> dict:
     """The reference product's per-fan spending block. This gateway keeps no spending history, so it
     says so: `available` is false and every amount is 0."""
@@ -177,10 +183,37 @@ def sent_message(account_id: int, msg: Any, with_user: Any, now: datetime) -> di
                  {**msg, "toUser": with_user})
 
 
+def sent_by_route(account_id: int, chat_id: int, msg: Any, now: datetime) -> dict | None:
+    """`messages.sent` for a DM the send route just made: OF's reply to the send, with the chat's fan `{id}` as
+    `toUser`. Its id is `sent_message`'s for the same message, so the poll's later frame is a duplicate."""
+    if not isinstance(msg, dict) or parse_time(msg.get("createdAt")) is None:
+        return None
+    mid = msg.get("id")
+    if type(mid) is not int or mid <= 0:
+        return None
+    if "chatUserId" in msg and str(msg["chatUserId"]) != str(chat_id):
+        return None
+    for field, expected in (("fromUser", account_id), ("toUser", chat_id)):
+        if field in msg:
+            user = msg[field]
+            if not isinstance(user, dict) or str(user.get("id")) != str(expected):
+                return None
+    payload = {"fromUser": {"id": account_id}, **msg}
+    return sent_message(account_id, payload, msg.get("toUser", {"id": chat_id}), now)
+
+
 def chat_queue_finished(account_id: int, queue_id: int, entry: dict, now: datetime) -> dict:
     """`chat_queue.finished` for one of the account's mass-message history entries (mass_poller): the
     entry as OF returned it, `id` the queue id, `ts` its `date` (or `now` when unreadable)."""
     return event("chat_queue.finished", account_id, queue_id, _ts(entry.get("date"), now), entry)
+
+
+def chat_queue_updated(account_id: int, queue_id: int, sent: int | None, viewed: int | None,
+                       entry: dict, now: datetime) -> dict:
+    """`chat_queue.updated` for a broadcast whose history entry, with counts (`sent`, `viewed`), grew past its highest
+    seen (mass_poller): the entry as OF returned it; the id carries the entry's counts, `ts` is the poll time."""
+    pair = ":".join("-" if n is None else str(n) for n in (sent, viewed))
+    return event("chat_queue.updated", account_id, f"{queue_id}:{pair}", iso(now), entry)
 
 
 MAPPED_KEYS = frozenset({"api2_chat_message", "post_expire", "chat_message_delete"})

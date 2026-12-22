@@ -1,9 +1,17 @@
+import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { db } from '../../db/index.js';
 import { requestLog } from '../../db/schema.js';
 import { env } from '../../env.js';
 import { parseAccountId } from '../proxy/routes.js';
 import { redactBody, redactHeaders, redactQuery } from './redact.js';
+
+declare module 'fastify' {
+  interface FastifyContextConfig {
+    /** false: never store bodies, whatever LOG_BODIES (`GET /v1/events` payloads outlive their replay window otherwise). */
+    logBodies?: false;
+  }
+}
 
 const PROXY_ROUTE = '/v1/:account/*';
 const ID_SEGMENT = /^(\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
@@ -39,8 +47,13 @@ export function toRow(request: FastifyRequest, reply: FastifyReply, { payload, i
   const status = reply.statusCode;
   const respBody = typeof payload === 'string' || Buffer.isBuffer(payload) ? payload : null;
   const reqBody =
-    Buffer.isBuffer(request.body) || typeof request.body === 'string' ? request.body : request.body == null ? null : JSON.stringify(request.body);
-  const keepBodies = env.LOG_BODIES === 'all' || (env.LOG_BODIES === 'errors' && status >= 400);
+    Buffer.isBuffer(request.body) || typeof request.body === 'string'
+      ? request.body
+      : request.body == null || request.body instanceof Readable
+        ? null
+        : JSON.stringify(request.body);
+  const keepBodies =
+    !actor.sandbox && request.routeOptions.config.logBodies !== false && (env.LOG_BODIES === 'all' || (env.LOG_BODIES === 'errors' && status >= 400));
   const account = (request.params as { account?: string } | undefined)?.account;
   return {
     id: request.id,

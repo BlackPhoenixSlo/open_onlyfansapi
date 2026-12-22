@@ -9,7 +9,7 @@ import { AppError } from '../../lib/errors.js';
 export default async function whoamiRoutes(app: FastifyInstance) {
   app.withTypeProvider<ZodTypeProvider>().get(
     '/whoami',
-    { config: { member: 'allow' }, schema: { tags: ['gateway'], response: { 200: whoami } } },
+    { config: { member: 'allow', sandbox: true }, schema: { tags: ['gateway'], response: { 200: whoami } } },
     async (request) => {
       const { actor } = request;
       const [team] = await db
