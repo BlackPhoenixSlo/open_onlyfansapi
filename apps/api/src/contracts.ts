@@ -241,13 +241,47 @@ const safeRedirectUrl = z
   }, 'redirectUrl must be http:// or https://');
 
 /** `POST /v1/connect-sessions`: mint a hosted/embeddable creator login link for this workspace. */
-export const createConnectSessionBody = z.object({
-  backend: connectSessionBackend.default('browserbase'),
-  proxyLabel: z.string().trim().min(1).max(200).optional(),
-  redirectUrl: safeRedirectUrl.optional(),
-  externalId: z.string().trim().min(1).max(128).optional(),
-  ttlSeconds: z.number().int().min(300).max(7200).default(1800),
-});
+export const createConnectSessionBody = z
+  .object({
+    backend: connectSessionBackend.default('browserbase'),
+    /** Required when `backend` is `'browserbase'`: caller's own Browserbase API key (held in memory only, never logged). */
+    browserbaseApiKey: z.string().trim().min(1).max(512).optional(),
+    /** Required when `backend` is `'browserbase'`: caller's own Browserbase project ID. */
+    browserbaseProjectId: z.string().trim().min(1).max(256).optional(),
+    proxyLabel: z.string().trim().min(1).max(200).optional(),
+    /** Optional inline proxy (`scheme://user:pass@host:port` or bulk-paste format); held in memory only, never logged. */
+    proxy: z.string().trim().min(1).max(2048).optional(),
+    redirectUrl: safeRedirectUrl.optional(),
+    externalId: z.string().trim().min(1).max(128).optional(),
+    ttlSeconds: z.number().int().min(300).max(7200).default(1800),
+  })
+  .superRefine((v, ctx) => {
+    if (v.proxy && v.proxyLabel) {
+      ctx.addIssue({ code: 'custom', path: ['proxy'], message: 'Pass proxy or proxyLabel, not both' });
+    }
+    if (v.backend === 'browserbase') {
+      if (!v.browserbaseApiKey) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['browserbaseApiKey'],
+          message: 'browserbaseApiKey is required when backend is browserbase',
+        });
+      }
+      if (!v.browserbaseProjectId) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['browserbaseProjectId'],
+          message: 'browserbaseProjectId is required when backend is browserbase',
+        });
+      }
+    } else if (v.browserbaseApiKey || v.browserbaseProjectId) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['browserbaseApiKey'],
+        message: 'Browserbase credentials are only valid when backend is browserbase',
+      });
+    }
+  });
 export type CreateConnectSessionBody = z.input<typeof createConnectSessionBody>;
 
 export const connectSession = z.object({

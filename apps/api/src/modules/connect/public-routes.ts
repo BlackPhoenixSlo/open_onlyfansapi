@@ -14,6 +14,7 @@ import { assertTeamLinked } from '../../lib/team-link.js';
 import { passThrough } from '../../lib/upstream.js';
 import { assertCsrf } from '../../plugins/csrf.js';
 import { claimAccount } from '../accounts/ownership.js';
+import { getConnectSecrets } from './secrets.js';
 import {
   completeConnectSession,
   previewConnectSession,
@@ -88,13 +89,22 @@ export default async function connectPublicRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const session = await requirePendingConnectSession(request.params.token);
       await assertTeamLinked(session.teamId);
+      const secrets = getConnectSecrets(session.id);
       const { email, password, proxy } = request.body;
       const upstreamPayload: Record<string, unknown> = {
         email,
         password,
         backend: session.backend,
       };
+      if (session.backend === 'browserbase') {
+        if (!secrets?.browserbaseApiKey || !secrets?.browserbaseProjectId) {
+          throw new AppError(410, 'connect_session_expired', 'This connect link has expired. Ask your app for a new link.');
+        }
+        upstreamPayload.browserbase_api_key = secrets.browserbaseApiKey;
+        upstreamPayload.browserbase_project_id = secrets.browserbaseProjectId;
+      }
       if (session.proxyLabel) upstreamPayload.proxy_label = session.proxyLabel;
+      else if (secrets?.proxy) upstreamPayload.proxy = secrets.proxy;
       else if (session.backend === 'local' && proxy) upstreamPayload.proxy = proxy;
 
       const res = await app.upstream.startBrowserLogin(JSON.stringify(upstreamPayload), session.teamId, request.id);

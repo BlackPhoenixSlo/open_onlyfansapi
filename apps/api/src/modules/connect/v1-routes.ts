@@ -19,6 +19,7 @@ export default async function connectV1Routes(app: FastifyInstance) {
   r.post(
     '/connect-sessions',
     {
+      config: { logBodies: false },
       schema: {
         tags,
         summary: 'Create a hosted creator login link',

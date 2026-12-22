@@ -12,6 +12,7 @@ import { env } from '../../env.js';
 import { AppError } from '../../lib/errors.js';
 import { newId, randomBase62 } from '../../lib/ids.js';
 import { hashKey } from '../../plugins/actor.js';
+import { deleteConnectSecrets, getConnectSecrets, storeConnectSecrets } from './secrets.js';
 
 type Row = typeof connectSession.$inferSelect;
 
@@ -22,10 +23,19 @@ export function deriveStatus(row: Pick<Row, 'connectedAt' | 'revokedAt' | 'expir
   return 'pending';
 }
 
+function effectiveStatus(row: Pick<Row, 'id' | 'backend' | 'connectedAt' | 'revokedAt' | 'expiresAt'>): ConnectSessionStatus {
+  const status = deriveStatus(row);
+  if (status === 'pending' && row.backend === 'browserbase') {
+    const secrets = getConnectSecrets(row.id);
+    if (!secrets?.browserbaseApiKey || !secrets?.browserbaseProjectId) return 'expired';
+  }
+  return status;
+}
+
 function toSession(row: Row): ConnectSession {
   return {
     id: row.id,
-    status: deriveStatus(row),
+    status: effectiveStatus(row),
     backend: row.backend,
     proxyLabel: row.proxyLabel,
     redirectUrl: row.redirectUrl,
@@ -64,6 +74,16 @@ export async function createConnectSession(
     })
     .returning();
 
+  storeConnectSecrets(
+    id,
+    {
+      ...(input.browserbaseApiKey ? { browserbaseApiKey: input.browserbaseApiKey } : {}),
+      ...(input.browserbaseProjectId ? { browserbaseProjectId: input.browserbaseProjectId } : {}),
+      ...(input.proxy ? { proxy: input.proxy } : {}),
+    },
+    expiresAt,
+  );
+
   const base = env.APP_URL.replace(/\/$/, '');
   return { session: toSession(row!), url: `${base}/connect/${token}` };
 }
@@ -92,6 +112,7 @@ export async function revokeConnectSession(teamId: string, id: string): Promise<
       .set({ revokedAt: new Date() })
       .where(and(eq(connectSession.id, id), isNull(connectSession.revokedAt)));
   }
+  deleteConnectSecrets(id);
 }
 
 async function findByToken(token: string) {
@@ -110,12 +131,13 @@ async function findByToken(token: string) {
 
 export async function previewConnectSession(token: string): Promise<ConnectSessionPreview> {
   const { session, workspaceName } = await findByToken(token);
+  const secrets = getConnectSecrets(session.id);
   return {
     id: session.id,
     workspace: { name: workspaceName },
-    status: deriveStatus(session),
+    status: effectiveStatus(session),
     backend: session.backend,
-    hasProxy: session.proxyLabel !== null,
+    hasProxy: session.proxyLabel !== null || Boolean(secrets?.proxy),
     redirectUrl: session.redirectUrl,
     externalId: session.externalId,
     accountId: session.accountId,
@@ -157,4 +179,5 @@ export async function completeConnectSession(id: string, accountId: number, user
     .update(connectSession)
     .set({ accountId, username, connectedAt: new Date() })
     .where(and(eq(connectSession.id, id), isNull(connectSession.connectedAt)));
+  deleteConnectSecrets(id);
 }

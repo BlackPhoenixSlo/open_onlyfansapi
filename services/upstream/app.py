@@ -504,10 +504,12 @@ def _browser_driver() -> browser_login.LoginDriver:
     return PlaywrightDriver()
 
 
-def _browserbase_driver() -> browser_login.LoginDriver:
+def _browserbase_driver(
+    *, api_key: str | None = None, project_id: str | None = None,
+) -> browser_login.LoginDriver:
     # Lazy like `_browser_driver`; needs only the Playwright package (the browser runs on Browserbase).
     from browser_login_browserbase import BrowserbaseDriver
-    return BrowserbaseDriver()
+    return BrowserbaseDriver(api_key=api_key, project_id=project_id)
 
 
 def _finish_browser_login(captured: browser_login.CapturedLogin, proxy_url: str | None,
@@ -572,6 +574,9 @@ class BrowserLoginStart(BaseModel):
     proxy_label: str | None = Field(default=None, min_length=1, max_length=200)
     # Where the browser runs: a local headed Chromium, or a Browserbase session (live view).
     backend: Literal["local", "browserbase"] = "local"
+    # Optional per-request Browserbase credentials (both required together; overrides host env).
+    browserbase_api_key: str | None = Field(default=None, min_length=1, max_length=512)
+    browserbase_project_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class BrowserLoginInput(BaseModel):
@@ -602,7 +607,21 @@ async def browser_login_start(
     proxy_url: str | None = None
     if body.proxy_label is not None and body.proxy and body.proxy.strip():
         raise ApiError(400, "invalid_proxy", "pass proxy or proxy_label, not both")
-    if body.backend == "browserbase":
+    bb_key = body.browserbase_api_key.strip() if body.browserbase_api_key is not None else None
+    bb_project = body.browserbase_project_id.strip() if body.browserbase_project_id is not None else None
+    if bb_key == "":
+        bb_key = None
+    if bb_project == "":
+        bb_project = None
+    has_bb_creds = bb_key is not None or bb_project is not None
+    if has_bb_creds:
+        if body.backend != "browserbase":
+            raise ApiError(400, "invalid_browserbase_credentials",
+                           "browserbase credentials require backend=browserbase")
+        if not bb_key or not bb_project:
+            raise ApiError(400, "invalid_browserbase_credentials",
+                           "pass both browserbase_api_key and browserbase_project_id")
+    if body.backend == "browserbase" and not has_bb_creds:
         from browser_login_browserbase import configured
         if not configured():
             raise ApiError(503, "browserbase_not_configured",
@@ -620,9 +639,16 @@ async def browser_login_start(
         proxy_url = proxies.proxy_url(entry)
     elif supervisor.require_proxy:
         raise ApiError(409, "proxy_required", "pass proxy: OF_REQUIRE_PROXY is on")
+    driver_factory = None
+    if body.backend == "browserbase":
+        driver_factory = (
+            functools.partial(_browserbase_driver, api_key=bb_key, project_id=bb_project)
+            if has_bb_creds
+            else _browserbase_driver
+        )
     job = login_manager.start(
         principal=principal, email=body.email, password=body.password, proxy_url=proxy_url,
-        driver_factory=_browserbase_driver if body.backend == "browserbase" else None,
+        driver_factory=driver_factory,
         finalize=functools.partial(_finalize_browser_login, bind_label=body.proxy_label)
         if body.proxy_label is not None else None)
     return {"jobId": job.id, "streamToken": job.stream_token, **job.snapshot()}

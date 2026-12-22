@@ -12,8 +12,9 @@ with 403). The proxy the operator picked is bound to the account after the login
 cURL binds it, so every later call for the account egresses through it, like an extension-captured
 login. A session that can't be created, or an OnlyFans page that won't load, fails the job at once.
 
-`BROWSERBASE_API_KEY` / `BROWSERBASE_PROJECT_ID` come from the environment only. The OF password is
-never logged or put into an error message.
+`BROWSERBASE_API_KEY` / `BROWSERBASE_PROJECT_ID` come from the environment unless the caller supplies
+per-request credentials (`api_key` + `project_id`). Neither the Browserbase key nor the OF password is
+ever logged or put into an error message.
 """
 from __future__ import annotations
 
@@ -57,9 +58,21 @@ def _env() -> tuple[str, str]:
     return key, project
 
 
-def _request(path: str, method: str = "GET", body: dict | None = None) -> dict[str, Any]:
+def _creds(api_key: str | None = None, project_id: str | None = None) -> tuple[str, str]:
+    if api_key is not None or project_id is not None:
+        if not api_key or not project_id:
+            raise BrowserbaseError("both Browserbase api_key and project_id are required")
+        return api_key, project_id
+    return _env()
+
+
+def _scrub(text: str, secret: str | None) -> str:
+    return text.replace(secret, "[redacted]") if secret else text
+
+
+def _request(path: str, method: str = "GET", body: dict | None = None, *, api_key: str | None = None) -> dict[str, Any]:
     """One Browserbase REST call (blocking; run it in a thread). Tests replace this symbol."""
-    key, _ = _env()
+    key = api_key if api_key is not None else _env()[0]
     req = urllib.request.Request(
         f"{BROWSERBASE_API}{path}", method=method,
         data=json.dumps(body).encode() if body is not None else None,
@@ -69,16 +82,18 @@ def _request(path: str, method: str = "GET", body: dict | None = None) -> dict[s
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as r:
             raw = r.read()
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:300]
+        detail = _scrub(e.read().decode(errors="replace")[:300], key)
         raise BrowserbaseError(f"Browserbase {method} {path} failed (HTTP {e.code}): {detail}",
                                e.code) from None
     except urllib.error.URLError as e:
-        raise BrowserbaseError(f"Browserbase {method} {path} failed: {e.reason}") from None
+        raise BrowserbaseError(_scrub(f"Browserbase {method} {path} failed: {e.reason}", key)) from None
     return json.loads(raw.decode() or "{}")
 
 
-async def _call(path: str, method: str = "GET", body: dict | None = None) -> dict[str, Any]:
-    return await asyncio.to_thread(_request, path, method, body)
+async def _call(path: str, method: str = "GET", body: dict | None = None, *, api_key: str | None = None) -> dict[str, Any]:
+    if api_key is None:
+        return await asyncio.to_thread(_request, path, method, body)
+    return await asyncio.to_thread(_request, path, method, body, api_key=api_key)
 
 
 def session_body(project_id: str) -> dict[str, Any]:
@@ -91,22 +106,23 @@ def session_body(project_id: str) -> dict[str, Any]:
     }
 
 
-async def create_session() -> dict[str, Any]:
+async def create_session(*, api_key: str | None = None, project_id: str | None = None) -> dict[str, Any]:
     """A Browserbase session. Raises on any refusal: there is no fallback."""
-    _, project = _env()
+    key, project = _creds(api_key, project_id)
+    override_key = key if api_key is not None else None
     try:
-        session = await _call("/sessions", "POST", session_body(project))
+        session = await _call("/sessions", "POST", session_body(project), api_key=override_key)
     except BrowserbaseError as e:
-        raise BrowserbaseError(f"couldn't start a Browserbase session: {e}",
+        raise BrowserbaseError(_scrub(f"couldn't start a Browserbase session: {e}", key),
                                e.status) from None
     if not session.get("id") or not session.get("connectUrl"):
         raise BrowserbaseError("Browserbase created a session without an id/connectUrl")
     return session
 
 
-async def live_view_url(session_id: str) -> str | None:
+async def live_view_url(session_id: str, *, api_key: str | None = None) -> str | None:
     try:
-        dbg = await _call(f"/sessions/{session_id}/debug")
+        dbg = await _call(f"/sessions/{session_id}/debug", api_key=api_key)
     except BrowserbaseError as e:
         log.warning("browserbase live view unavailable: %s", e)
         return None
@@ -117,10 +133,11 @@ async def live_view_url(session_id: str) -> str | None:
     return url
 
 
-async def release(session_id: str) -> None:
+async def release(session_id: str, *, api_key: str | None = None, project_id: str | None = None) -> None:
     try:
-        _, project = _env()
-        await _call(f"/sessions/{session_id}", "POST", {"projectId": project, "status": "REQUEST_RELEASE"})
+        key, project = _creds(api_key, project_id)
+        override_key = key if api_key is not None else None
+        await _call(f"/sessions/{session_id}", "POST", {"projectId": project, "status": "REQUEST_RELEASE"}, api_key=override_key)
     except BrowserbaseError as e:  # the session times out on its own
         log.info("browserbase release failed: %s", e)
 
@@ -129,9 +146,17 @@ class BrowserbaseDriver(PlaywrightDriver):
     """`PlaywrightDriver` over CDP to a Browserbase session. `on_session(driver)` runs as soon as the
     session (and its live view URL) exists, before the CDP connect."""
 
-    def __init__(self, on_session: Callable[[BrowserbaseDriver], Any] | None = None) -> None:
+    def __init__(
+        self,
+        on_session: Callable[[BrowserbaseDriver], Any] | None = None,
+        *,
+        api_key: str | None = None,
+        project_id: str | None = None,
+    ) -> None:
         super().__init__()
         self._on_session = on_session
+        self._api_key = api_key
+        self._project_id = project_id
         self._browser = None
         self.session_id: str | None = None
         self.live_view_url: str | None = None
@@ -141,9 +166,9 @@ class BrowserbaseDriver(PlaywrightDriver):
         job binds the operator's proxy to the account after the login."""
         from playwright.async_api import async_playwright
 
-        session = await create_session()
+        session = await create_session(api_key=self._api_key, project_id=self._project_id)
         self.session_id = session["id"]
-        self.live_view_url = await live_view_url(self.session_id)
+        self.live_view_url = await live_view_url(self.session_id, api_key=self._api_key)
         if self._on_session is not None:
             self._on_session(self)
         self._pw = await async_playwright().start()
@@ -160,4 +185,4 @@ class BrowserbaseDriver(PlaywrightDriver):
                 with contextlib.suppress(Exception):
                     await getattr(obj, closer)()
         if self.session_id:
-            await release(self.session_id)
+            await release(self.session_id, api_key=self._api_key, project_id=self._project_id)

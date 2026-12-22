@@ -940,3 +940,75 @@ def test_input_no_longer_takes_a_code(bb_client, monkeypatch):
     r = bb_client.post(f"/login/browser/{job_id}/input", headers={**AUTH, **PRINCIPAL},
                        json={"type": "otp", "code": CODE})
     assert r.status_code == 422
+
+
+# ─── per-request (BYO) Browserbase credentials ─────────────────────
+
+def test_per_request_browserbase_creds_work_without_host_env_and_scrub_key_from_errors(monkeypatch):
+    monkeypatch.delenv("BROWSERBASE_API_KEY", raising=False)
+    monkeypatch.delenv("BROWSERBASE_PROJECT_ID", raising=False)
+    seen = []
+
+    def urlopen(req, timeout):
+        seen.append((req.method, req.full_url, req.headers.get("X-bb-api-key"),
+                     json.loads(req.data.decode()) if req.data else None))
+        if req.full_url.endswith("/sessions") and req.method == "POST":
+            return io.BytesIO(json.dumps({"id": "sess-byo", "connectUrl": "wss://connect.example.invalid/byo"}).encode())
+        if req.full_url.endswith("/debug"):
+            return io.BytesIO(json.dumps({"debuggerFullscreenUrl": "https://live.example.invalid/byo"}).encode())
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr(bb.urllib.request, "urlopen", urlopen)
+    sess = asyncio.run(bb.create_session(api_key="bb_byo_secret", project_id="proj-byo"))
+    assert sess["id"] == "sess-byo"
+    assert asyncio.run(bb.live_view_url("sess-byo", api_key="bb_byo_secret")) == "https://live.example.invalid/byo"
+    asyncio.run(bb.release("sess-byo", api_key="bb_byo_secret", project_id="proj-byo"))
+
+    assert [s[2] for s in seen] == ["bb_byo_secret", "bb_byo_secret", "bb_byo_secret"]
+    assert seen[0][3]["projectId"] == "proj-byo"
+    assert seen[2][3] == {"projectId": "proj-byo", "status": "REQUEST_RELEASE"}
+
+    # An upstream error that echoes the key must never leak it.
+    def fail_open(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"bad key bb_byo_secret"))
+
+    monkeypatch.setattr(bb.urllib.request, "urlopen", fail_open)
+    with pytest.raises(bb.BrowserbaseError) as e:
+        asyncio.run(bb.create_session(api_key="bb_byo_secret", project_id="proj-byo"))
+    assert e.value.status == 401 and "bb_byo_secret" not in str(e.value) and "[redacted]" in str(e.value)
+
+
+def test_start_route_validates_and_forwards_per_request_browserbase_creds(login_fakes, monkeypatch):  # noqa: F811
+    monkeypatch.delenv("BROWSERBASE_API_KEY", raising=False)
+    monkeypatch.delenv("BROWSERBASE_PROJECT_ID", raising=False)
+    monkeypatch.setattr(upstream.supervisor, "require_proxy", False)
+    seen_kwargs = []
+
+    def fake_factory(*, api_key=None, project_id=None):
+        seen_kwargs.append((api_key, project_id))
+        return BBFakeDriver([Observation("ready")])
+
+    monkeypatch.setattr(upstream, "_browserbase_driver", fake_factory)
+    with TestClient(upstream.app) as c:
+        # Missing host env + no per-request creds -> 503
+        r = _start(c)
+        assert (r.status_code, r.json()["error"]["code"]) == (503, "browserbase_not_configured")
+        # Partial creds -> 400
+        r = _start(c, browserbase_api_key="bb_only_key")
+        assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_browserbase_credentials")
+        r = _start(c, browserbase_project_id="proj-only")
+        assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_browserbase_credentials")
+        # Creds on local backend -> 400
+        r = c.post("/login/browser/start", headers={**AUTH, **PRINCIPAL}, json={
+            "email": "e@x.test", "password": "hunter2", "backend": "local",
+            "browserbase_api_key": "bb_k", "browserbase_project_id": "proj-1",
+        })
+        assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_browserbase_credentials")
+        # Both creds on browserbase backend -> 200 even with host env unset, and key never echoed
+        r = _start(c, browserbase_api_key="bb_byo_key_123", browserbase_project_id="proj-byo-1")
+        assert r.status_code == 200, r.text
+        assert "bb_byo_key_123" not in r.text
+        job_id = r.json()["jobId"]
+        snap = _poll_until(c, job_id, "done")
+        assert "bb_byo_key_123" not in json.dumps(snap)
+        assert seen_kwargs == [("bb_byo_key_123", "proj-byo-1")]
